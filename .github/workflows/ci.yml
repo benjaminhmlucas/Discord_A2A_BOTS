@@ -64,6 +64,8 @@ jobs:
           package-manager-cache: false
       - run: python -m pip install -r requirements-dev.txt
       - run: python scripts/check_ci_policy.py
+      - run: python scripts/check_comments.py
+      - run: python scripts/check_manifest.py
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy

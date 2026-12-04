@@ -1,9 +1,3 @@
-"""Read workflow YAML as data and reject unsafe PR/CI configurations.
-
-Run this checker from a trusted checkout when inspecting another checkout. It does
-not execute candidate code or detect every semantic prompt-injection attempt.
-"""
-
 import argparse
 import re
 from pathlib import Path
@@ -34,7 +28,6 @@ ACTION_INPUTS = {
         "output": ("runner.temp",),
     },
 }
-# Exact reviewed commits: an action update must change this trusted list deliberately.
 ACTION_PINS = {
     "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
     "actions/setup-python": "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
@@ -43,13 +36,20 @@ ACTION_PINS = {
     "github/codeql-action/init": "33d7b85da1a04171e211befe2c739303b9a4c066",
     "github/codeql-action/analyze": "33d7b85da1a04171e211befe2c739303b9a4c066",
 }
-# Allowlist, not denylist: if/continue-on-error/concurrency/env/uses etc. are rejected.
 JOB_KEYS = {"name", "runs-on", "timeout-minutes", "permissions", "strategy", "steps"}
 STEP_KEYS = {"name", "id", "uses", "with", "run", "env", "if"}
+RUNNERS = {"test": "${{ matrix.os }}", "credentials-macos": "macos-15"}
+DEFAULT_RUNNER = "ubuntu-24.04"
+QUALITY_GATES = {
+    "python scripts/check_ci_policy.py": "policy_gate_required",
+    "python scripts/check_comments.py": "comment_gate_required",
+    "python scripts/check_manifest.py": "manifest_gate_required",
+}
+YAML_BOOL = "tag:yaml.org,2002:bool"
 
 
 class PolicyError(ValueError):
-    """Only checker-owned static codes may enter workflow diagnostics."""
+    pass
 
 
 def require(condition, code):
@@ -58,22 +58,23 @@ def require(condition, code):
 
 
 class UniqueLoader(yaml.SafeLoader):
-    """Duplicate YAML keys must not conceal settings from a policy reviewer."""
-
     def construct_mapping(self, node, deep=False):
         keys = [self.construct_object(key, deep=deep) for key, _ in node.value]
         require(len(set(keys)) == len(keys), "duplicate_yaml_key")
         return super().construct_mapping(node, deep=deep)
 
 
-# GitHub uses YAML 1.2 booleans: keep `on` as a string without changing SafeLoader.
-UniqueLoader.yaml_implicit_resolvers = {
-    key: [rule for rule in rules if rule[0] != "tag:yaml.org,2002:bool"]
-    for key, rules in yaml.SafeLoader.yaml_implicit_resolvers.items()
-}
-UniqueLoader.add_implicit_resolver(
-    "tag:yaml.org,2002:bool", re.compile(r"^(?:true|false|True|False|TRUE|FALSE)$"), list("tTfF")
-)
+def use_yaml_1_2_booleans(loader):
+    loader.yaml_implicit_resolvers = {
+        key: [rule for rule in rules if rule[0] != YAML_BOOL]
+        for key, rules in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    loader.add_implicit_resolver(
+        YAML_BOOL, re.compile(r"^(?:true|false|True|False|TRUE|FALSE)$"), list("tTfF")
+    )
+
+
+use_yaml_1_2_booleans(UniqueLoader)
 
 
 def strings(value):
@@ -94,18 +95,18 @@ def validate_expressions(value, permitted=(), code="untrusted_expression"):
             require(match.group(1).strip() in permitted, code)
 
 
-def validate_workflow(text, name):
-    # YAML 1.1 (PyYAML) ends comments at U+0085/U+2028/U+2029; YAML 1.2 does not. Plain
-    # printable ASCII removes that and other parser disagreements about hidden fields.
+def require_unambiguous_yaml(text):
     require(PRINTABLE.fullmatch(text) is not None, "non_ascii_workflow")
-    # Reject aliases as well as anchors: cyclic or shared structures can hide fields.
-    # Explicit tags (e.g. `!!bool off`) are resolved differently across YAML versions.
     tokens = list(yaml.scan(text))
     require(
         not any(isinstance(token, (yaml.AnchorToken, yaml.AliasToken)) for token in tokens),
         "yaml_alias_or_anchor",
     )
     require(not any(isinstance(token, yaml.TagToken) for token in tokens), "yaml_tag")
+
+
+def validate_workflow(text, name):
+    require_unambiguous_yaml(text)
     loader = UniqueLoader(text)
     try:
         workflow = loader.get_single_data()
@@ -150,12 +151,7 @@ def validate_workflow(text, name):
         if name == "codeql.yml":
             permissions["security-events"] = "write"
         require(job.get("permissions", workflow["permissions"]) == permissions, "job_permissions")
-        runner = job.get("runs-on")
-        # Only the isolated native credential job may use the pinned macOS image.
-        expected_runner = {"test": "${{ matrix.os }}", "credentials-macos": "macos-15"}.get(
-            identity, "ubuntu-24.04"
-        )
-        require(runner == expected_runner, "untrusted_runner")
+        require(job.get("runs-on") == RUNNERS.get(identity, DEFAULT_RUNNER), "untrusted_runner")
         if identity not in ("test", "analyze"):
             require("strategy" not in job, "untrusted_job_matrix")
         else:
@@ -167,7 +163,7 @@ def validate_workflow(text, name):
             strategy = job.get("strategy")
             require(
                 strategy == {"fail-fast": False, "matrix": matrix}
-                and strategy["fail-fast"] is False,  # 0 == False, but 0 is not a boolean.
+                and strategy["fail-fast"] is False,
                 "untrusted_job_matrix",
             )
         for key, value in job.items():
@@ -225,14 +221,10 @@ def validate_workflow(text, name):
                     )
         require(checkout, "checkout_required")
         if name == "ci.yml" and identity == "quality":
-            gates = [
-                step for step in steps if step.get("run") == "python scripts/check_ci_policy.py"
-            ]
-            require(
-                len(gates) == 1,
-                "policy_gate_required",
-            )
-            require(set(gates[0]) <= {"name", "run"}, "policy_gate_execution")
+            for command, code in QUALITY_GATES.items():
+                gates = [step for step in steps if step.get("run") == command]
+                require(len(gates) == 1, code)
+                require(set(gates[0]) <= {"name", "run"}, "policy_gate_execution")
 
 
 def owned_path(path):
@@ -255,8 +247,14 @@ def validate_directory(root=ROOT):
         validate_workflow(path.read_text(encoding="utf-8"), path.name)
 
 
+def static_code(error):
+    return str(error) if isinstance(error, PolicyError) else type(error).__name__
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Validate the CI workflows against the repository's workflow policy."
+    )
     parser.add_argument("root", nargs="?", type=Path, default=ROOT)
     args = parser.parse_args()
     try:
@@ -269,9 +267,7 @@ def main():
         RecursionError,
         yaml.YAMLError,
     ) as error:
-        # Static codes/types only: hostile YAML and credentials never reach logs.
-        code = str(error) if isinstance(error, PolicyError) else type(error).__name__
-        print("CI policy rejected: " + code)
+        print("CI policy rejected: " + static_code(error))
         return 1
     print("CI policy passed: workflow permissions, runners, actions and expressions validated.")
     return 0
