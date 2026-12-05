@@ -16,6 +16,7 @@ Use a numeric bot mention in the configured channel, followed by one command:
 <@BOT_ID> /web https://example.com/page
 <@BOT_ID> /search search terms
 <@BOT_ID> /mcp docs {"query":"search terms"}
+<@BOT_ID> /mcp list
 ```
 
 `/web` fetches one page with GET. It does not execute scripts, load linked resources,
@@ -29,6 +30,13 @@ Discussion continuations cannot invoke capabilities. A bot reply beginning with 
 of these commands remains ordinary discussion text, including with capabilities disabled.
 An explicit human capability command is denied when capabilities are disabled;
 it does not fall back to a model reply.
+
+`/mcp list` is for the owner only. It shows the aliases this bot lets the owner use,
+each with an example of its required argument names and types, and names any optional
+ones. Fixed arguments, connection names, endpoints, remote tool names and credentials
+are never shown, and listing contacts no server. The reply goes to the owner's DM
+with this bot; the channel only gets a notice that it was delivered privately.
+Anyone else gets the usual capability denial.
 
 ## Operator configuration
 
@@ -77,6 +85,7 @@ verified for your read-only server before considering enablement:
 
 User and bot IDs must also appear in the bridge's global allowlist and enabled roster.
 Every tool needs its own explicit user/bot scope. At most 32 aliases are allowed;
+`list` and `web` are reserved in any letter case and are rejected as aliases;
 argument graphs share the [schema and size limits](mcp-connections.md).
 Search aliases require the exact query-only input schema shown above.
 The unreleased inline HTTP/`parameters` format is replaced, with no migration path.
@@ -197,6 +206,11 @@ test sink, not a replacement for the authorization or transport being tested.
 framing/UTF-8, bounded malformed and oversized events, and real cancellation notifications
 for active discovery/tool requests. It checks initialization exclusions, both protocol
 revisions, sessionless requests, timeouts and failed/hanging cleanup.
+`tests/test_mcp_list.py` covers `/mcp list` through the Discord consumer: owner-only
+parsing, refusal for other users, bots and disabled capabilities, per-user and per-bot
+filtering, examples that show only argument names and types, no server contact, no
+internals or credentials in the reply, delivery to the owner's verified DM only, and
+rejection of `list` and `web` aliases in any letter case.
 
 These isolated checks do not establish acceptance of an operator's particular server,
 credential scope or live Discord delivery. Keep the feature disabled until required CI,
