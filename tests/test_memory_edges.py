@@ -1,5 +1,3 @@
-"""Additional memory boundary failures through real files and production request handling."""
-
 import asyncio
 import json
 import os
@@ -67,8 +65,6 @@ def test_cancellation_waits_for_actual_atomic_work_to_finish(tmp_path, mode):
     author = owner_dm()
     message = Message(1, "", author.dm, author)
     entered, release = threading.Event(), threading.Event()
-    # Pause the transaction's final filesystem step: the note replacement for a commit,
-    # and closing the pending record for a roll-forward recovery.
     operation, suffix = ("replace", "notes.md") if mode == "commit" else ("unlink", "pending.json")
     original = getattr(os, operation)
     before = (root / "notes.md").read_bytes()
@@ -102,7 +98,6 @@ def test_cancellation_waits_for_actual_atomic_work_to_finish(tmp_path, mode):
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
-        # Both transactions completed despite cancellation; recovery kept the confirmed text.
         assert (root / "notes.md").read_bytes() == b"after"
         assert memory.store.pending() is None
         if mode == "recover":
@@ -221,7 +216,6 @@ def test_excerpt_limit_cannot_expose_a_partial_credential(tmp_path, command):
             return await capabilities.execute(request, Privacy(root))
 
     result = asyncio.run(scenario())
-    # Redaction runs on the whole note before the 12000-character excerpt limit.
     assert canary[:10] not in result and "a" * (MAX_TEXT - 10) in result
 
 
@@ -254,7 +248,6 @@ def test_missing_memory_file_reports_a_fixed_memory_reason(tmp_path):
 
 
 def discord_message(**overrides):
-    """Build an incoming message with discord.py's own gateway parser, not a fake."""
     events = []
     state = ConnectionState(
         dispatch=lambda event, *args: events.append((event, args)),
@@ -292,8 +285,6 @@ def test_real_discord_dm_authorizes_only_the_owner(tmp_path):
     config = memory_config(root)
     memory = MemoryAccess(config, lambda _: None)
     owner = discord_message()
-    # discord.py leaves the recipient unknown on an inbound DM; ownership comes from
-    # the authenticated author and the private, non-guild channel type.
     assert owner.channel.type is discord.ChannelType.private and owner.channel.recipient is None
     assert owner_memory_dm(owner, C, config)
     assert memory.authorize("/memory status", owner, C).mode == "status"
@@ -335,10 +326,10 @@ def test_dm_command_requires_the_verified_owner_dm(tmp_path):
             config=memory_config(root),
         )
         author = owner_dm()
-        author.resolved_dm.id = 402  # create_dm() names a different DM than the inbound one.
+        author.resolved_dm.id = 402
         await bridge.handle(Message(1, "/memory private private", author.dm, author))
         assert author.dm.sent[-1][0].content == (
-            "Bridge: memory request refused (Private memory destination denied)."
+            "Bridge: memory request refused (Private destination denied)."
         )
         assert "SYNTHETIC PRIVATE VALUE" not in "\n".join(m.content for m, _ in author.dm.sent)
 
@@ -365,7 +356,6 @@ def test_privacy_scan_tolerates_only_vanished_non_markdown_entries(tmp_path):
     walk = os.walk
 
     def listing(name):
-        # A directory listing that names an entry removed before it is inspected.
         def fake_walk(top, **options):
             for directory, children, files in walk(top, **options):
                 yield directory, children, files + [name]
@@ -399,15 +389,10 @@ def test_credential_containing_a_private_value_is_masked_whole(tmp_path):
 
 
 def test_token_shaped_value_split_by_a_private_value_is_masked(tmp_path):
-    """A credential-shaped value that is not configured must not leak in pieces."""
     root = tmp_path / "memory"
     populate(root)
-    # Synthetic Discord-token shape, assembled at runtime so the release scan of this
-    # source never sees a credential-shaped literal.
     token = ".".join(["MTIzNDU2Nzg5MDEyMzQ1Njc4OQ", "GqzAbc", "abcdefghijklmnopqrstuvwxyz0123"])
     (root / "public.md").write_text("Bot token: " + token, encoding="utf-8")
-    # Every non-empty line of a PRIVATE block is matched, so a short line like "qz"
-    # appears inside the token and could split it before credential masking.
     (root / "private.md").write_text(
         "<!--PRIVATE:START-->SYNTHETIC PRIVATE VALUE\nqz<!--PRIVATE:END-->", encoding="utf-8"
     )
@@ -436,7 +421,6 @@ def test_token_shaped_value_split_by_a_private_value_is_masked(tmp_path):
 
 @pytest.mark.parametrize("kind", ["shaped", "configured"])
 def test_private_line_containing_a_credential_stays_private(tmp_path, kind):
-    """Masking credentials first must not stop the surrounding PRIVATE line matching."""
     root = tmp_path / "memory"
     populate(root)
     shaped = ".".join(["MTIzNDU2Nzg5MDEyMzQ1Njc4OQ", "GqzAbc", "abcdefghijklmnopqrstuvwxyz0123"])
@@ -445,7 +429,7 @@ def test_private_line_containing_a_credential_stays_private(tmp_path, kind):
     (root / "private.md").write_text(
         f"<!--PRIVATE:START-->{line}<!--PRIVATE:END-->", encoding="utf-8"
     )
-    (root / "public.md").write_bytes(("Facts\n" + line).encode())  # Exact LF on all platforms.
+    (root / "public.md").write_bytes(("Facts\n" + line).encode())
     config = memory_config(root)
 
     async def scenario():
@@ -463,7 +447,6 @@ WEBHOOK = "https://discord.com/api/webhooks/"
 
 
 def test_credential_match_swallowing_private_markers_cannot_publish_the_block(tmp_path):
-    """A greedy webhook match must not erase PRIVATE markers before they are honoured."""
     root = tmp_path / "memory"
     populate(root)
     text = (
@@ -518,7 +501,6 @@ def test_credential_match_crossing_a_private_value_cannot_split_it(tmp_path):
 
 def test_span_redaction_merges_matches_and_fails_closed():
     assert redact_spans("ab cd ef", ("AB",), ()) == "[private] cd ef"
-    # Overlapping and adjacent matches become one placeholder; text between stays.
     assert redact_spans("one two three four", ("one two", "two three"), ()) == "[private] four"
     assert redact_spans("keyvalue rest", ("key",), ("value",)) == "[private] rest"
     assert redact_spans("plain", ("", " "), ("",)) == "plain"
@@ -529,14 +511,11 @@ def test_span_redaction_merges_matches_and_fails_closed():
 
 
 def test_span_redaction_covers_overlaps_glued_tokens_and_owner_text():
-    # Overlapping occurrences of one value or credential leave no fragment.
     assert redact_spans("x k1k1k y", ("k1k",), ()) == "x [private] y"
     assert redact_spans("ababa", (), ("aba",)) == "[private]"
-    # A token glued to a private value forms its shape only after redaction.
     glued = "zzzzz" + "D" * 28 + "." + "E" * 6 + "." + "F" * 27
     result = redact_spans(glued, ("zzzzz",), ())
     assert "D" * 10 not in result and "F" * 10 not in result
-    # Owner-private text keeps PRIVATE blocks but masks credentials as whole spans.
     token = ".".join(["M" * 24, "GabcDE", "x" * 30])
     owner = redact_spans(
         "<!--PRIVATE:START-->v<!--PRIVATE:END--> " + token, (), ("M" * 20,), markers=False
@@ -545,14 +524,11 @@ def test_span_redaction_covers_overlaps_glued_tokens_and_owner_text():
 
 
 def test_span_redaction_masks_every_credential_shape_including_nested_tokens():
-    # A second token starting inside the first token's last segment is also masked.
     nested = "x" * 23 + "." + "y" * 6 + "." + "a-" + "c" * 23 + "." + "d" * 6 + "." + "e" * 25
     assert redact_spans(nested, (), ()) == "[private]"
     key = "AIza" + "k" * 35
     hook = WEBHOOK + "123/abc"
     assert redact_spans(f"k {key} h {hook} end", (), ()) == "k [private] h [private] end"
-    # Long runs of key/webhook prefixes stay linear and are fully masked. The bound is
-    # generous: quadratic rescanning of a 64 KiB run took several seconds per call.
     started = time.perf_counter()
     assert redact_spans("-AIza" * 13107, (), ()) == "-[private]"
     assert redact_spans("AIza" + "-AIza" * 13106, (), ()) == "[private]"
@@ -562,10 +538,8 @@ def test_span_redaction_masks_every_credential_shape_including_nested_tokens():
 
 
 def test_span_redaction_finds_shapes_formed_by_removal_and_contained_matches():
-    # Removing the value makes a token shape whose last segment also holds a key shape.
     token = "M" * 24 + ".GabcDE.-AIza" + "k" * 30
     assert redact_spans("x zzzzzzzzzz" + token + " y", ("zzzzzzzzzz",), ()) == "x [private] y"
-    # A match wholly inside another adds nothing and leaves the outer range intact.
     assert redact_spans("a abc z", ("abc",), ("b",)) == "a [private] z"
 
 

@@ -1,5 +1,3 @@
-"""Single Discord consumer for all identities; providers cannot control routing."""
-
 import asyncio
 import json
 import re
@@ -27,7 +25,7 @@ from bridge_authorization import (
     owner_memory_dm,
     private_destination,
 )
-from bridge_capabilities import Capabilities
+from bridge_capabilities import Capabilities, ToolListRequest
 from bridge_http import CapabilityError
 from bridge_memory import MemoryRequest
 from bridge_state import START, STRIP, State
@@ -56,7 +54,6 @@ DISCUSSION_CONTROL = (
 
 
 def discussion_reply(text):
-    """An invalid control response can never issue another handoff token."""
     fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text.strip(), re.S | re.I)
     try:
         result = json.loads(fenced.group(1) if fenced else text)
@@ -74,9 +71,7 @@ def discussion_reply(text):
 def load_config(root=ROOT):
     config = json.loads(config_path(root).read_text(encoding="utf-8"))
     config = validate_runtime_config(config, NAMES)
-    Capabilities(
-        config, print, Path(root)
-    )  # Startup/preflight validates policy without dispatch or audit output.
+    Capabilities(config, print, Path(root))
     return config
 
 
@@ -134,7 +129,6 @@ class Bridge:
         while not self.client.is_closed():
             try:
                 self.write_health()
-                # Transactions let either active bot issue exactly one expiry notice.
                 if self.client.is_ready():
                     for expired in self.state.expired():
                         channel = self.client.get_channel(expired["channel"])
@@ -174,7 +168,6 @@ class Bridge:
         return await asyncio.wait_for(destination.send(text, **kwargs), self.config["send_seconds"])
 
     async def capture(self, message, text):
-        # Explicit original request survives queue wait, subsequent traffic, and history truncation.
         history = []
         async for previous in message.channel.history(
             limit=self.config["history_messages"], before=message
@@ -206,7 +199,7 @@ class Bridge:
                 return
             task.cancel()
             with suppress(asyncio.CancelledError, asyncio.TimeoutError):
-                await asyncio.wait_for(task, 25)  # Bounded process/network cleanup grace.
+                await asyncio.wait_for(task, 25)
             self.health.update(
                 last_error="TotalDeadline", requests_failed=self.health["requests_failed"] + 1
             )
@@ -239,7 +232,7 @@ class Bridge:
         if message.author.bot:
             session = self.state.claim(message, self.bot_id)
             if not session:
-                return  # No ad-hoc bot chains, parked-bot exceptions, or legacy markers.
+                return
         text = re.sub(r"<@!?\d+>", "", STRIP.sub("", content)).strip()
         memory_command = re.match(
             r"^\s*((?:<@!?\d+>\s*)+)(/memory(?:\s|$).*)", content, re.I | re.S
@@ -248,17 +241,16 @@ class Bridge:
             selected = [int(i) for i in re.findall(r"<@!?(\d+)>", memory_command[1])]
             if next((i for i in selected if i in self.config["enabled_bots"]), None) != self.bot_id:
                 return
-            text = memory_command[2].strip()  # Preserve JSON text, routing examples and mentions.
+            text = memory_command[2].strip()
         elif owner_dm:
             text = content.strip()
         elif not message.author.bot and re.match(r"^/memory(?:\s|$)", text, re.I):
-            return  # An identity mentioned inside note data cannot select a memory operation.
+            return
         start = START.fullmatch(text) if not message.author.bot else None
         if start:
             first = next((i for i in mentions if i in self.config["enabled_bots"]), None)
             if first != self.bot_id:
                 return
-        # Deduplicate before any reply, so a replayed message (even a refused one) is silent.
         if self.state.seen(self.bot_id, message.id):
             if session:
                 self.state.fail(session[0])
@@ -267,15 +259,17 @@ class Bridge:
             work = authorize_work(text, message, self.bot_id, CODEX_APP_ID, self.config)
             capability = self.capabilities.authorize(text, message, self.bot_id)
             memory_request = isinstance(capability, MemoryRequest)
+            tool_list = isinstance(capability, ToolListRequest)
+            direct = memory_request or tool_list
             private_memory = memory_request and capability.private
-            private = work or private_memory
+            private = work or private_memory or tool_list
+            kind = "memory" if private_memory else "MCP tool list" if tool_list else "work"
         except WorkDenied as denied:
             if session:
-                self.state.fail(session[0])  # A handoff cannot leave its discussion busy.
+                self.state.fail(session[0])
             await self.send(message.channel, str(denied), message)
             return
         except CapabilityError:
-            # Only human commands reach capability denial; bot handoffs remain chat.
             await self.send(
                 message.channel,
                 "Bridge: capability request denied; check configuration and command arguments.",
@@ -316,30 +310,25 @@ class Bridge:
                 )
                 return
             if private:
-                # Resolve private destination before invoking tools; no public fallback for results.
                 destination = await asyncio.wait_for(
                     message.author.create_dm(), self.config["send_seconds"]
                 )
-                if private_memory and (
+                if (private_memory or tool_list) and (
                     not private_destination(destination, self.config["owner_id"])
-                    # A command sent in a DM must come from this verified owner DM.
                     or (owner_dm and destination.id != message.channel.id)
                 ):
-                    raise CapabilityError("Private memory destination denied")
+                    raise CapabilityError("Private destination denied")
                 await self.send(
                     destination,
-                    f"Bridge: accepted private {'memory' if private_memory else 'work'} request {message.id}.",
+                    f"Bridge: accepted private {kind} request {message.id}.",
                 )
                 if work:
                     text = re.sub(r"^/work\s*", "", text, flags=re.I).strip()
                     if not text:
                         raise ValueError("Empty work request")
-            # Tool-enabled work accepts only the authenticated owner's explicit text.
-            # History, display names, attachments and curated public context are data
-            # supplied by other principals and cannot authorize local tool actions.
             context = (
                 text
-                if private or memory_request
+                if private or direct
                 else await asyncio.wait_for(
                     self.capture(message, text), self.config["send_seconds"]
                 )
@@ -354,12 +343,10 @@ class Bridge:
                 )
             public_context = (
                 ""
-                if private or memory_request
+                if private or direct
                 else (self.root / self.config["public_context_file"]).read_text(encoding="utf-8")
             )
-            # Private memory commands are parsed data with no provider access; preserve exact
-            # write text until the owner privately reviews and confirms it.
-            if not memory_request:
+            if not direct:
                 context, public_context = await asyncio.to_thread(
                     self.privacy.filter_many, context, public_context
                 )
@@ -375,20 +362,18 @@ class Bridge:
             acquired = True
             self.health["active_message_id"] = message.id
             self.write_health()
-            memory_reply = None
+            direct_reply = None
             if capability is not None:
                 if not self.state.start_request(reservation):
                     raise asyncio.TimeoutError("Capability reservation expired")
                 budget_started = True
                 result = await self.capabilities.execute(capability, self.privacy)
-                if isinstance(capability, MemoryRequest):
-                    memory_reply = result
+                if direct:
+                    direct_reply = result
                 else:
                     context += result
             else:
                 await self.capabilities.refresh_credentials()
-            # Credential resolution/rotation may have added values after the first
-            # context pass. Protect the original request and public context too.
             context = self.capabilities.redact(context)
             public_context = self.capabilities.redact(public_context)
             prompt = (
@@ -412,8 +397,8 @@ class Bridge:
                     NAMES[i] for i in self.config["enabled_bots"]
                 )
                 prompt += DISCUSSION_CONTROL
-            if memory_reply is not None:
-                reply = memory_reply
+            if direct_reply is not None:
+                reply = direct_reply
             else:
                 async with message.channel.typing():
                     provider_budget = min(
@@ -431,7 +416,7 @@ class Bridge:
             decision = "continue"
             if session:
                 reply, decision = discussion_reply(reply)
-            reply = reply.strip() if memory_reply is not None else STRIP.sub("", reply).strip()
+            reply = reply.strip() if direct_reply is not None else STRIP.sub("", reply).strip()
             if not private:
                 reply = await asyncio.to_thread(self.privacy.filter, reply)
             self.capabilities.refresh_secrets()
@@ -471,7 +456,7 @@ class Bridge:
             if private and destination.id != message.channel.id:
                 await self.send(
                     message.channel,
-                    f"Bridge: {'memory' if private_memory else 'work'} result delivered privately to the owner.",
+                    f"Bridge: {kind} result delivered privately to the owner.",
                     message,
                 )
             self.health.update(
@@ -495,7 +480,6 @@ class Bridge:
             if isinstance(exc, asyncio.TimeoutError):
                 notice = "Bridge: request timed out; please try again."
             elif memory_request and isinstance(exc, CapabilityError):
-                # Memory refusals are static literals (conflict, expired confirmation, busy).
                 notice = f"Bridge: memory request refused ({exc})."
             else:
                 notice = "Bridge: request failed; details are recorded locally. Please try again."
