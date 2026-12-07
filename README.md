@@ -156,6 +156,8 @@ default; shared task/protocol records remain read-only. See [scoped memory polic
 & .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 & .\.venv\Scripts\python.exe scripts/check_release.py
 & .\.venv\Scripts\python.exe scripts/check_ci_policy.py
+& .\.venv\Scripts\python.exe scripts/check_comments.py
+& .\.venv\Scripts\python.exe scripts/check_manifest.py
 & .\.venv\Scripts\python.exe -m coverage run -m pytest tests -q
 & .\.venv\Scripts\python.exe -m coverage json
 & .\.venv\Scripts\python.exe -m coverage report
