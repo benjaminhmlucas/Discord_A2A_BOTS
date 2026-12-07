@@ -22,7 +22,11 @@ def git(root, *args):
     subprocess.run([GIT, "-C", str(root), *args], check=True, capture_output=True)
 
 
-def repository(root, files, baseline=None):
+def listing(entries):
+    return json.dumps({"format": 1, "files": entries})
+
+
+def repository(root, files, baseline=None, allowlist=None):
     git(root, "init", "-q")
     for name, text in files.items():
         path = root / name
@@ -30,9 +34,19 @@ def repository(root, files, baseline=None):
         path.write_bytes(text.encode("utf-8") if isinstance(text, str) else text)
     debt = root / comments.BASELINE
     debt.parent.mkdir(parents=True, exist_ok=True)
-    debt.write_text(json.dumps({"format": 1, "files": baseline or {}}), encoding="utf-8")
+    debt.write_text(listing(baseline or {}), encoding="utf-8")
+    original = baseline if allowlist is None else allowlist
+    (root / comments.ALLOWLIST).write_text(listing(original or {}), encoding="utf-8")
     git(root, "add", "-A")
     return root
+
+
+def pin(root):
+    return comments.digest((root / comments.ALLOWLIST).read_bytes())
+
+
+def check(root):
+    return comments.findings(root, pin(root))
 
 
 def recorded(source):
@@ -67,7 +81,7 @@ def test_clean_and_recorded_unchanged_files_pass(tmp_path):
         {"clean.py": "x = 1\n", "legacy.py": LEGACY, "notes.md": "# heading\n"},
         {"legacy.py": recorded(LEGACY)},
     )
-    assert comments.findings(root) == (2, [])
+    assert check(root) == (2, [])
 
 
 def test_recorded_digest_ignores_windows_line_endings(tmp_path):
@@ -76,7 +90,7 @@ def test_recorded_digest_ignores_windows_line_endings(tmp_path):
         {"legacy.py": LEGACY.replace("\n", "\r\n").encode()},
         {"legacy.py": recorded(LEGACY)},
     )
-    assert comments.findings(root) == (1, [])
+    assert check(root) == (1, [])
 
 
 @pytest.mark.parametrize(
@@ -100,16 +114,70 @@ def test_recorded_digest_ignores_windows_line_endings(tmp_path):
     ],
 )
 def test_debt_on_new_or_changed_files_fails_with_fix(tmp_path, files, baseline, message):
-    count, problems = comments.findings(repository(tmp_path, files, baseline))
+    count, problems = check(repository(tmp_path, files, baseline))
     assert count == len(files)
     assert len(problems) == 1 and problems[0].startswith(message)
 
 
 def test_comment_gate_command_reports_and_exits(tmp_path, capsys):
     root = repository(tmp_path, {"new.py": "x = 1  # why\n"})
-    assert comments.main(root) == 1
+    assert comments.main(root, pin(root)) == 1
     output = capsys.readouterr().out
     assert "FAIL new.py" in output and "1 findings" in output
+
+
+def test_refreshed_exemption_for_a_changed_legacy_file_fails(tmp_path):
+    changed = LEGACY + "y = 2\n"
+    root = repository(
+        tmp_path,
+        {"legacy.py": changed},
+        {"legacy.py": recorded(changed)},
+        {"legacy.py": recorded(LEGACY)},
+    )
+    assert check(root) == (
+        1,
+        [
+            "legacy.py: exemption is not in scripts/comment_debt_allowlist.json; "
+            "scripts/comment_debt.json only allows deleting entries.",
+            "legacy.py: 1 comments and 0 docstrings. New and changed files must have none: "
+            "remove them and fix whatever they were explaining.",
+        ],
+    )
+
+
+def test_new_file_with_a_matching_exemption_fails(tmp_path):
+    root = repository(tmp_path, {"new.py": LEGACY}, {"new.py": recorded(LEGACY)}, {})
+    count, problems = check(root)
+    assert count == 1 and len(problems) == 2
+    assert problems[0].startswith("new.py: exemption is not in scripts/comment_debt_allowlist")
+    assert problems[1].startswith("new.py: 1 comments and 0 docstrings")
+
+
+def test_deleting_exemptions_passes(tmp_path):
+    root = repository(
+        tmp_path,
+        {"legacy.py": LEGACY, "cleaned.py": "x = 1\n"},
+        {"legacy.py": recorded(LEGACY)},
+        {"legacy.py": recorded(LEGACY), "cleaned.py": recorded("# old\nx = 1\n")},
+    )
+    assert check(root) == (2, [])
+
+
+def test_edited_allowlist_fails_alone(tmp_path):
+    root = repository(tmp_path, {"new.py": LEGACY}, {}, {})
+    pinned = pin(root)
+    (root / comments.ALLOWLIST).write_text(listing({"new.py": recorded(LEGACY)}), encoding="utf-8")
+    assert comments.findings(root, pinned) == (
+        1,
+        [
+            "scripts/comment_debt_allowlist.json: changed; "
+            "the original allowlist is fixed and never edited."
+        ],
+    )
+
+
+def test_pinned_allowlist_matches_this_repository():
+    assert pin(ROOT) == comments.ALLOWLIST_DIGEST
 
 
 def test_comment_gate_passes_on_this_repository():
@@ -134,7 +202,8 @@ def test_manifest_digests_match_staged_git_bytes(tmp_path):
         "a.txt": sha("alpha\n"),
         "b/c.txt": sha("same\n"),
         "d.txt": sha("same\n"),
-        comments.BASELINE: sha(json.dumps({"format": 1, "files": {}})),
+        comments.BASELINE: sha(listing({})),
+        comments.ALLOWLIST: sha(listing({})),
     }
     assert manifest.digests(root) == dict(sorted(expected.items()))
 

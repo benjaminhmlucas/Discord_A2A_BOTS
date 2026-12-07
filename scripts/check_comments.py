@@ -10,6 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = "scripts/comment_debt.json"
+ALLOWLIST = "scripts/comment_debt_allowlist.json"
+ALLOWLIST_DIGEST = "ee78cb337bce9e3027ca7815344c84338a733d97093c2cc720803ef36982a7f9"
 DEFINITIONS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 
 
@@ -39,11 +41,28 @@ def debt(source):
     return comments, docstrings
 
 
-def findings(root=ROOT):
-    root = Path(root)
+def exemptions(root, pinned):
+    allowlist = (root / ALLOWLIST).read_bytes()
+    if digest(allowlist) != pinned:
+        return None, [f"{ALLOWLIST}: changed; the original allowlist is fixed and never edited."]
+    original = json.loads(allowlist.decode("utf-8"))["files"]
     recorded = json.loads((root / BASELINE).read_text(encoding="utf-8"))["files"]
+    problems = [
+        f"{name}: exemption is not in {ALLOWLIST}; {BASELINE} only allows deleting entries."
+        for name, value in sorted(recorded.items())
+        if original.get(name) != value
+    ]
+    return {
+        name: value for name, value in recorded.items() if original.get(name) == value
+    }, problems
+
+
+def findings(root=ROOT, pinned=ALLOWLIST_DIGEST):
+    root = Path(root)
+    recorded, problems = exemptions(root, pinned)
     names = python_files(root)
-    problems = []
+    if recorded is None:
+        return len(names), problems
     for name in names:
         data = (root / name).read_bytes()
         try:
@@ -65,8 +84,8 @@ def findings(root=ROOT):
     return len(names), problems
 
 
-def main(root=ROOT):
-    count, problems = findings(root)
+def main(root=ROOT, pinned=ALLOWLIST_DIGEST):
+    count, problems = findings(root, pinned)
     for problem in problems:
         print("FAIL " + problem)
     print(f"Checked {count} Python files for comments and docstrings; {len(problems)} findings.")
