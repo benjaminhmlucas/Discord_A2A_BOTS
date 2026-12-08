@@ -1,5 +1,3 @@
-"""Bounded provider calls; authentication never enters URLs or prompts."""
-
 import asyncio
 import json
 import os
@@ -32,7 +30,6 @@ def secret(name):
 
 
 def child_env():
-    # Codex auth uses its own auth store. Bot/provider/webhook secrets are not inherited.
     allow = {
         "SYSTEMROOT",
         "WINDIR",
@@ -85,7 +82,6 @@ async def codex(prompt, work=False):
     config = json.loads(config_path(ROOT).read_text(encoding="utf-8"))
     runtime = ROOT / "chat_runtime"
     runtime.mkdir(exist_ok=True)
-    # No user config, plugins, MCP servers, shared memory instructions, or default tools in public chat.
     cmd = [
         NODE,
         CODEX,
@@ -195,7 +191,7 @@ class Gemini:
                                 if candidates
                                 else []
                             )
-                            text = "\n".join(
+                            text = "".join(
                                 p.get("text", "") for p in parts if not p.get("thought")
                             ).strip()
                             if not text:
@@ -211,7 +207,6 @@ class Gemini:
 async def claude(prompt, work=False):
     if work:
         raise ValueError("Claude bridge does not execute local work")
-    # Public replies use subscription OAuth, without inherited tools, hooks or MCP servers.
     args = [
         "--tools",
         "",
