@@ -32,7 +32,6 @@
     "bridge_oauth_flow.py": "3fe9be8486549a5a69338e0362d4de3cfb24cc16e06644f3de6c96a4cdabed17",
     "bridge_oauth_grants.py": "fdb0c0b11e3adfabe26338e45bb7267235c2ae6b162b4c475c82eff895b4da7c",
     "bridge_privacy.py": "433e26cfedf66c1a5c2cfde6b4eadf26fc41fff0ca1f7a2ff626a56faf138eb7",
-    "bridge_providers.py": "3fd3cd1aeb63864b006c9c3a66f19745e9c0f1375747c5935b10752266b655bf",
     "bridge_runtime.py": "c1866dfc14e2e8be1ffc3ba6e6b3905d779b4a41fd6bd91f7b25645a776dc97d",
     "bridge_runtime_credentials.py": "30d3e115fe22f9327f0ffddcd9adde1dd5d2e4065ca5bc3aad401e4bc9f7cab0",
     "bridge_settings.py": "a2e715ccd677cb4cf73ebeeb82da9754d1f63e061f7bb713dd73320e6604eb66",

@@ -6,8 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import os
+
 import pytest
+
+os.environ["BOTBRIDGE_CONFIG_FILE"] = str(Path(__file__).parent / "fixtures/bridge_config.json")
 import bridge_providers as providers
+import bridge_runtime as runtime
 import bridge_runtime_credentials as runtime_credentials
 
 
@@ -149,6 +154,18 @@ def test_codex_cli_contract_and_cleanup(tmp_path, work, model, outcome):
         assert ("workspace-write" in args) == work
         assert ("features.shell_tool=false" in args) == (not work)
         assert ("-m" in args) == bool(model)
+        for isolation in (
+            "--strict-config",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--ephemeral",
+            'approval_policy="never"',
+            'web_search="disabled"',
+            "features.apps=false",
+            "features.plugins=false",
+        ):
+            assert isolation in args
+        assert ("project_doc_max_bytes=0" in args) == (not work)
         assert kwargs["stdin"] == asyncio.subprocess.PIPE
         assert kwargs["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
         assert kwargs["cwd"] == (str(tmp_path) if work else tmp_path / "chat_runtime")
@@ -269,7 +286,39 @@ def test_gemini_contract(mode):
         if mode != "work":
             args, kwargs = session.post.call_args
             assert "synthetic-key" not in args[0]
+            assert "synthetic-key" not in json.dumps(kwargs["json"])
             assert kwargs["headers"] == {"x-goog-api-key": "synthetic-key"}
+
+
+def gemini_parts(*parts):
+    session = Session([Response(result={"candidates": [{"content": {"parts": list(parts)}}]})])
+    with (
+        patch.object(providers, "secret", return_value="synthetic-key"),
+        patch.object(providers.aiohttp, "ClientSession", return_value=session),
+    ):
+        return asyncio.run(providers.Gemini("synthetic-model")("fixture"))
+
+
+def test_gemini_text_parts_are_joined_exactly_as_returned():
+    assert (
+        gemini_parts(
+            {"text": "First line,"},
+            {"thought": True, "text": "hidden reasoning"},
+            {"text": " same line.\nSecond line."},
+        )
+        == "First line, same line.\nSecond line."
+    )
+
+
+@pytest.mark.parametrize("split", [1, 2, 13, 25])
+def test_discussion_envelope_split_across_gemini_parts_stays_valid(split):
+    envelope = json.dumps({"decision": "continue", "reply": "One short sentence."})
+    text = gemini_parts(
+        {"text": envelope[:split]},
+        {"thought": True, "text": "hidden reasoning"},
+        {"text": envelope[split:]},
+    )
+    assert runtime.discussion_reply(text) == ("One short sentence.", "continue")
 
 
 @pytest.mark.parametrize("mode", ["ok", "error", "empty", "exit", "timeout", "work"])
@@ -298,6 +347,9 @@ def test_claude_contract_and_cleanup(mode):
             args, kwargs = spawn.call_args
             assert args[args.index("--tools") + 1] == ""
             assert "--strict-mcp-config" in args and "--no-session-persistence" in args
+            assert args[args.index("--setting-sources") + 1] == ""
+            assert json.loads(args[args.index("--mcp-config") + 1]) == {"mcpServers": {}}
+            assert "--disable-slash-commands" in args
             assert kwargs["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "synthetic-oauth"
             assert kwargs["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc.communicate.assert_awaited_once_with(b"first\nsecond")
