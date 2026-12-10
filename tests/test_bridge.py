@@ -129,6 +129,17 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(opts["allowed_mentions"].users)
         self.assertEqual(len(self.calls), 5)
         self.assertTrue(all("test topic" in prompt for prompt, _ in self.calls))
+        notices = [
+            "This is not the final discussion turn; 4 more turns follow yours.",
+            "This is not the final discussion turn; 3 more turns follow yours.",
+            "This is not the final discussion turn; 2 more turns follow yours.",
+            "This is not the final discussion turn; 1 more turn follows yours.",
+            "This is the final discussion turn. Summarize the conclusion.",
+        ]
+        for (prompt, _), notice in zip(self.calls, notices, strict=True):
+            self.assertEqual(
+                [line for line in prompt.splitlines() if "discussion turn" in line], [notice]
+            )
         await self.c.handle(trigger)
         self.assertEqual(len(self.calls), 5)
 
