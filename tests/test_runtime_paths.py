@@ -236,6 +236,23 @@ class DiscussionControls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.provider.await_count, 1)
         self.assertEqual(self.a.provider.await_count, 1)
 
+    async def test_stop_on_final_turn_reports_completion(self):
+        self.c.provider = AsyncMock(
+            return_value=json.dumps({"decision": "continue", "reply": "First reply."})
+        )
+        self.a.provider = AsyncMock(
+            return_value=json.dumps({"decision": "stop", "reply": "TEST COMPLETE."})
+        )
+        await self.c.handle(Message(1, f"<@{C}> /discuss 2 topic", self.channel))
+        trigger = self.channel.sent[-1][0]
+        self.channel.sender = A
+        await self.a.handle(trigger)
+        result = self.channel.sent[-1][0]
+        self.assertEqual(result.content, "TEST COMPLETE.\n\n_(Discussion complete.)_")
+        with self.a.state.connect() as db:
+            row = db.execute("SELECT status,busy,token FROM discussions").fetchone()
+            self.assertEqual(tuple(row), ("complete", 0, ""))
+
     async def test_consensus_ends_before_turn_budget(self):
         self.c.provider = AsyncMock(
             return_value=json.dumps({"decision": "consensus", "reply": "All participants agree."})

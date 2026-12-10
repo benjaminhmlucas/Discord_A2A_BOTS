@@ -440,7 +440,7 @@ class Bridge:
                 marker = self.state.advance(session[0], self.bot_id, next_bot)
                 if marker:
                     suffix = f"\n\n<@{next_bot}> {marker}"
-                elif decision == "stop":
+                elif decision == "stop" and session[1] > 1:
                     suffix = "\n\n_(Discussion stopped by the participant; no further handoff.)_"
                 elif decision == "consensus":
                     suffix = "\n\n_(Discussion complete: consensus reported.)_"
