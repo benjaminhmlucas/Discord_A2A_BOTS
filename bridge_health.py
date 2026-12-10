@@ -1,5 +1,3 @@
-"""Independent local health monitor, supervised separately from Discord consumers."""
-
 import json
 import os
 import shutil
@@ -32,12 +30,18 @@ def inspect(root=ROOT):
                     "stale": stale,
                     "last_success": data.get("last_success"),
                     "last_error": data.get("last_error"),
+                    "last_outcome": data.get("last_outcome"),
                     "queued": data.get("queued"),
                     "active_message_id": data.get("active_message_id"),
                 }
             )
             if data.get("last_error"):
-                failures.append(f"bot {identity} last request failed: {data['last_error']}")
+                outcome = data.get("last_outcome")
+                reason = outcome.get("outcome") if isinstance(outcome, dict) else None
+                failures.append(
+                    f"bot {identity} last request failed: {data['last_error']}"
+                    + (f" ({reason})" if isinstance(reason, str) else "")
+                )
         except (OSError, ValueError, KeyError):
             failures.append(f"bot {identity} health unavailable")
     try:

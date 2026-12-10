@@ -1,12 +1,17 @@
 import asyncio
 import json
+import math
 import os
+import random
+import re
 import tempfile
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import aiohttp
 
-from bridge_contracts import ProviderError
+from bridge_contracts import LIMIT_TYPES, ProviderError, reset_time
 from bridge_settings import ROOT, local_path, local_settings, config_path, read_identity_config
 from bridge_runtime_credentials import RuntimeCredentials, legacy, native_names
 import shutil
@@ -18,6 +23,12 @@ NODE = str(_node if _node.is_absolute() else ROOT / _node)
 CODEX = str(local_path("codex_cli"))
 CLAUDE = str(local_path("claude_cli"))
 MEMORY = str(local_path("memory_dir"))
+GEMINI_BODY_LIMIT = 65536
+GEMINI_RETRY_CEILING = 30
+CLAUDE_OUTPUT_LIMIT = 4_000_000
+JITTER = random.SystemRandom()
+QUOTA_FAILURE = "type.googleapis.com/google.rpc.QuotaFailure"
+RETRY_INFO = "type.googleapis.com/google.rpc.RetryInfo"
 
 
 def secret(name):
@@ -156,6 +167,56 @@ async def codex(prompt, work=False):
         output.unlink(missing_ok=True)
 
 
+def pacific_offset(moment):
+    march = datetime(moment.year, 3, 8, 10, tzinfo=UTC)
+    november = datetime(moment.year, 11, 1, 9, tzinfo=UTC)
+    start = march + timedelta(days=(6 - march.weekday()) % 7)
+    end = november + timedelta(days=(6 - november.weekday()) % 7)
+    return -7 if start <= moment < end else -8
+
+
+def pacific_midnight(now):
+    moment = datetime.fromtimestamp(now, UTC)
+    day = (moment + timedelta(hours=pacific_offset(moment))).date() + timedelta(days=1)
+    midnight = datetime(day.year, day.month, day.day, 8, tzinfo=UTC)
+    if pacific_offset(midnight - timedelta(hours=1)) == -7:
+        midnight -= timedelta(hours=1)
+    return int(midnight.timestamp())
+
+
+def gemini_quota(body):
+    try:
+        details = json.loads(body)["error"]["details"]
+    except (ValueError, TypeError, KeyError):
+        return "unknown", None
+    limit, delay = "unknown", None
+    for detail in details if isinstance(details, list) else []:
+        if not isinstance(detail, dict):
+            continue
+        if detail.get("@type") == QUOTA_FAILURE and isinstance(detail.get("violations"), list):
+            for violation in detail["violations"]:
+                quota = violation.get("quotaId") if isinstance(violation, dict) else None
+                if not isinstance(quota, str):
+                    continue
+                if "PerDay" in quota:
+                    limit = "per_day"
+                elif "PerMinute" in quota and limit == "unknown":
+                    limit = "per_minute"
+        elif detail.get("@type") == RETRY_INFO:
+            match = re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,9})?s", str(detail.get("retryDelay")))
+            delay = math.ceil(float(match[0][:-1])) if match else delay
+    return limit, delay
+
+
+async def bounded_body(response):
+    body = bytearray()
+    async for chunk in response.content.iter_chunked(8192):
+        body += chunk
+        if len(body) > GEMINI_BODY_LIMIT:
+            return b""
+    return bytes(body)
+
+
 class Gemini:
     def __init__(self, model):
         self.model = model
@@ -177,7 +238,31 @@ class Gemini:
                         async with session.post(
                             url, headers={"x-goog-api-key": self.key}, json=payload
                         ) as resp:
-                            if resp.status in (429, 500, 502, 503, 504) and attempt < 2:
+                            if resp.status == 402:
+                                raise ProviderError(
+                                    "GeminiHTTP402", "usage_limited", "prepaid_credit"
+                                )
+                            if resp.status == 429:
+                                limit, delay = gemini_quota(await bounded_body(resp))
+                                if limit == "per_day":
+                                    raise ProviderError(
+                                        "GeminiHTTP429",
+                                        "usage_limited",
+                                        limit,
+                                        pacific_midnight(time.time()),
+                                    )
+                                wait = max(2**attempt + JITTER.uniform(0, 1), delay or 0)
+                                if attempt == 2 or wait > GEMINI_RETRY_CEILING:
+                                    raise ProviderError(
+                                        "GeminiHTTP429",
+                                        "rate_limited",
+                                        limit,
+                                        int(time.time()) + delay if delay else None,
+                                    )
+                                await asyncio.sleep(wait)
+                                attempt += 1
+                                continue
+                            if resp.status in (500, 502, 503, 504) and attempt < 2:
                                 await resp.read()
                                 await asyncio.sleep(2**attempt)
                                 attempt += 1
@@ -202,6 +287,44 @@ class Gemini:
                             raise
                         await asyncio.sleep(2**attempt)
                         attempt += 1
+
+
+def claude_reply(stdout, returncode):
+    if len(stdout) > CLAUDE_OUTPUT_LIMIT:
+        raise ProviderError("ClaudeOutputInvalid")
+    result, limit = None, None
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "rate_limit_event":
+            info = event.get("rate_limit_info")
+            limit = info if isinstance(info, dict) and info.get("status") == "rejected" else None
+        elif event.get("type") == "result":
+            result = event
+    if limit is not None and (returncode or result is None or result.get("is_error")):
+        kind = limit.get("rateLimitType")
+        raise ProviderError(
+            "ClaudeBackendError",
+            "usage_limited",
+            kind if isinstance(kind, str) and kind in LIMIT_TYPES else "unknown",
+            reset_time(limit.get("resetsAt")),
+        )
+    if returncode:
+        raise ProviderError(f"ClaudeExit{returncode}")
+    if result is None:
+        raise ProviderError("ClaudeOutputInvalid")
+    if result.get("is_error"):
+        if result.get("api_error_status") == 429:
+            raise ProviderError("ClaudeBackendError", "rate_limited", "unknown")
+        raise ProviderError("ClaudeBackendError")
+    reply = result.get("result")
+    if not isinstance(reply, str) or not reply.strip():
+        raise ProviderError("EmptyClaudeResponse")
+    return reply.strip()
 
 
 async def claude(prompt, work=False):
@@ -231,7 +354,8 @@ async def claude(prompt, work=False):
         CLAUDE,
         "-p",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         *args,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
@@ -242,15 +366,7 @@ async def claude(prompt, work=False):
     )
     try:
         stdout, _ = await asyncio.wait_for(proc.communicate(prompt.encode("utf-8")), 120)
-        if proc.returncode:
-            raise ProviderError(f"ClaudeExit{proc.returncode}")
-        result = json.loads(stdout.decode("utf-8"))
-        if result.get("is_error"):
-            raise ProviderError("ClaudeBackendError")
-        reply = result.get("result", "").strip()
-        if not reply:
-            raise ProviderError("EmptyClaudeResponse")
-        return reply
+        return claude_reply(stdout, proc.returncode)
     finally:
         if proc.returncode is None:
             await asyncio.shield(kill_tree(proc))

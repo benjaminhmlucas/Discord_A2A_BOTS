@@ -19,6 +19,8 @@ Run `initialize.py` with your own IDs. It refuses to overwrite existing local se
 
 `allowed_user_ids` accepts trusted numeric Discord users. An empty list is invalid. `owner_id` identifies the single local-work owner, while `allow_work` defaults to false. The owner must also be allowlisted for requests.
 
+`collaboration` holds the bot collaboration flags and defaults to `{"phase1": false}`. Turning `phase1` on makes failure notices name the bot and its [failure reason](failure-reasons.md); reasons are recorded in health files and logs either way.
+
 `BOTBRIDGE_CONFIG_FILE` is a configuration-path override used by offline tests. Do not set it in production unless deliberately selecting another local configuration. It does not override the separate local settings file.
 
 The default model entry for Codex is blank so the CLI uses its default. Configure a model available to your account if needed. The Gemini model and provider CLI versions are documented starting points; changing them requires verification with your account.
