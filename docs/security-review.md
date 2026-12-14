@@ -98,10 +98,23 @@ Management operations explicitly set `BOTBRIDGE_PM2_METADATA_ONLY=1` so process-
 lookup and operation summaries use metadata instead of blocking Windows WMI metrics.
 This requires the pinned Client.executeRemote adapter too. Direct PM2 monitoring
 without this opt-in retains normal CPU/memory collection.
-The adapter intentionally requires PM2 7.1.2. A dependency update that
+The adapter intentionally requires PM2 7.1.4. A dependency update that
 changes this version must update and retest the adapter and both npm manifests
 together. The production logrotate installer copies the committed manifest and integrity
 lock and runs npm ci with lifecycle scripts disabled; CI audits that same graph.
+For 7.1.4, compared with the previously reviewed 7.1.2, the files the adapter depends on
+are byte-identical: `lib/paths.js`, `lib/Client.js`, `lib/God/ActionMethods.js`,
+`lib/API/Modules/NPM.js` and the command-line parser. `lib/God.js` changes how a stop
+that arrives while an app is still starting is handled: an intentional stop no longer
+marks the app online or arms a restart, and a stopped app with a restart delay now shows
+`stopped` instead of `waiting restart`. The real lifecycle test asserts `stopped` for
+exit code 103. Other changes are a cluster-mode `node_args` fix, TAR module path and
+shell hardening (GHSA-wg6h-79r6-hmj7, GHSA-47x5-53jc-g6m5; BotBridge installs no TAR
+modules), `pm2.flush` behavior and type definitions. PM2 now depends on `ws` 8.23.1,
+which the shared override already pinned for GHSA-37g9-w4hg-h9qr. `cli-tableau` 2.0.1 is
+now vendored in `modules/cli-tableau` with a prototype pollution fix, dropping `chalk`
+and five transitive packages from both graphs; like the bundled Chokidar copy, npm
+overrides and `npm audit` cannot see it. It only formats PM2's CLI tables.
 For 7.1.2, compared with the previously reviewed 7.0.4, the socket-path module and the
 module installer are unchanged. `Client.executeRemote` keeps its signature; the Client
 changes only make RPC disconnects close the connection being closed. God monitoring keeps
@@ -112,9 +125,9 @@ The actual Windows lifecycle test also disables the metadata flag and checks tha
 ordinary process monitoring still returns numeric CPU and memory measurements.
 Both npm graphs keep the shared overrides, including `ip-address` 10.7.4 for
 [GHSA-rxp7-6hxx-x8q5](https://github.com/advisories/GHSA-rxp7-6hxx-x8q5).
-PM2 7.1.2 no longer depends on `ip-address`, `basic-ftp` or `chokidar`, so those
+PM2 7.1.2 and later no longer depend on `ip-address`, `basic-ftp` or `chokidar`, so those
 three overrides currently match nothing; they stay as a guard if a later version brings
-the packages back. PM2 7.1.2 instead ships its own patched copy of Chokidar 3.6.0 for
+the packages back. PM2 instead ships its own patched copy of Chokidar 3.6.0 for
 `pm2 start --watch`, which npm overrides and `npm audit` cannot see. BotBridge services
 run with `watch: false`, so that copy is not used here.
 pm2-logrotate is pinned at 3.0.1, compared with the previously reviewed 3.0.0 package.
@@ -188,6 +201,6 @@ operators must inspect fresh recovery/health state and repair the cause. It does
 restart stopped services merely to make monitoring green.
 
 Recovery's metadata-only process-list RPC avoids Windows CPU/memory query delays.
-The adapter enables it only for an explicit boolean flag in pinned PM2 7.1.2;
+The adapter enables it only for an explicit boolean flag in pinned PM2 7.1.4;
 normal monitoring continues to collect metrics. The actual scheduled-task test
 verifies cold recovery, deliberately stopped service preservation and cleanup.
