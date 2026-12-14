@@ -38,7 +38,7 @@ ACTION_PINS = {
 }
 JOB_KEYS = {"name", "runs-on", "timeout-minutes", "permissions", "strategy", "steps"}
 STEP_KEYS = {"name", "id", "uses", "with", "run", "env", "if"}
-RUNNERS = {"test": "${{ matrix.os }}", "credentials-macos": "macos-15"}
+RUNNERS = {"test": "${{ matrix.os }}", "credentials-macos": "macos-15-intel"}
 DEFAULT_RUNNER = "ubuntu-24.04"
 QUALITY_GATES = {
     "python scripts/check_ci_policy.py": "policy_gate_required",

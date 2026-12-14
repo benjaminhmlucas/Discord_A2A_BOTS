@@ -46,6 +46,14 @@ redirects cannot be pinned by the bridge.
 Native macOS/Linux stores are exercised in the dedicated `credentials-macos` and
 `credentials-linux` CI jobs with disposable keychains; add both to the required
 checks when the ruleset is next reviewed. See [mcp-authentication.md](mcp-authentication.md).
+The macOS job runs on the `macos-15-intel` hosted image. Since November 2026, GitHub's
+arm64 macOS hosts (`macos-15`, `macos-26`) often accept a job and never come online, so
+the job is cancelled after 15 minutes without running a step (actions/runner-images#15291).
+The Intel image runs the same macOS 15 Keychain. Both macOS 15 images retire on
+November 29, 2027, so move the job to a supported image before then.
+CI uses Node 24.24.0. Node 24.15.0 had a Windows-only stack buffer overrun in its TCP
+code (fixed in 24.16.0) that intermittently killed `npm audit` with exit code 0xC0000409
+and no output (nodejs/node#62991).
 
 ## Repository protections
 
