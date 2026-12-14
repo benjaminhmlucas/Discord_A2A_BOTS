@@ -1,5 +1,3 @@
-"""Real Windows launch paths must not allocate a console for their helpers."""
-
 import asyncio
 import json
 import os
@@ -41,7 +39,7 @@ elif '--probe-json' in sys.argv:
         file.write(payload)
     print('WINDOW-PROBE-OUTPUT', flush=True)
 else:
-    print(json.dumps({'result': payload, 'is_error': False}))
+    print(json.dumps({'type': 'result', 'result': payload, 'is_error': False}))
 """
 
 

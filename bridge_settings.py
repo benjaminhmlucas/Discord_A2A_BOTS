@@ -1,5 +1,3 @@
-"""Local configuration, kept outside Git. Examples contain no real identities."""
-
 import json
 import os
 from pathlib import Path
@@ -7,13 +5,11 @@ from typing import Any
 from collections.abc import Iterable
 
 ROOT = Path(__file__).resolve().parent
-# The local control window replaces these together; see bridge_control_journal.
 IMPORT_FILES = ("bridge_config.json", "local_settings.json", "public_context.md")
 IMPORT_JOURNAL = ".botbridge-memory/control-import.json"
 
 
 def recover_interrupted_import(root: str | Path = ROOT) -> None:
-    """Roll back a control-window import that a process exit left half applied."""
     if (Path(root) / IMPORT_JOURNAL).exists():
         from bridge_control_journal import recover
 
@@ -61,7 +57,6 @@ def identity_ids(config: dict[str, Any]) -> list[int]:
 def validate_runtime_config(
     config: dict[str, Any], launch_ids: Iterable[int] | None = None
 ) -> dict[str, Any]:
-    """One side-effect-free runtime/CLI validator; capabilities validate separately."""
     config = dict(config)
     ids = identity_ids(config)
     identities = set(ids) if launch_ids is None else set(launch_ids)
@@ -75,6 +70,13 @@ def validate_runtime_config(
             raise ValueError(f"Invalid request limit: {key}")
     if type(config.get("allow_work", False)) is not bool:
         raise ValueError("allow_work must be a Boolean")
+    collaboration = config.setdefault("collaboration", {"phase1": False})
+    if (
+        not isinstance(collaboration, dict)
+        or set(collaboration) != {"phase1"}
+        or type(collaboration["phase1"]) is not bool
+    ):
+        raise ValueError("collaboration must contain only the Boolean phase1")
     if set(ids) != identities:
         raise ValueError(
             "Bot identities differ from the launch configuration; restart after changes"
