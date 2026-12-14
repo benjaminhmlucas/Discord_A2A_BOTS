@@ -193,6 +193,11 @@ class Response:
             }
         )
         self.read = AsyncMock()
+        self.content = SimpleNamespace(iter_chunked=self.chunks)
+
+    async def chunks(self, size):
+        for chunk in ():
+            yield chunk
 
     async def __aenter__(self):
         return self
@@ -323,7 +328,11 @@ def test_discussion_envelope_split_across_gemini_parts_stays_valid(split):
 
 @pytest.mark.parametrize("mode", ["ok", "error", "empty", "exit", "timeout", "work"])
 def test_claude_contract_and_cleanup(mode):
-    result = {"result": "" if mode == "empty" else "synthetic reply", "is_error": mode == "error"}
+    result = {
+        "type": "result",
+        "result": "" if mode == "empty" else "synthetic reply",
+        "is_error": mode == "error",
+    }
     proc = SimpleNamespace(
         returncode=None if mode == "timeout" else 3 if mode == "exit" else 0,
         communicate=AsyncMock(
@@ -345,6 +354,8 @@ def test_claude_contract_and_cleanup(mode):
                 asyncio.run(providers.claude("first\nsecond", mode == "work"))
         if mode != "work":
             args, kwargs = spawn.call_args
+            assert args[args.index("--output-format") + 1] == "stream-json"
+            assert "--verbose" in args
             assert args[args.index("--tools") + 1] == ""
             assert "--strict-mcp-config" in args and "--no-session-persistence" in args
             assert args[args.index("--setting-sources") + 1] == ""

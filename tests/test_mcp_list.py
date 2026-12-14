@@ -231,5 +231,5 @@ def test_list_is_withheld_when_the_private_destination_is_wrong(tmp_path):
     assert public.sent[-1][0].content == (
         "Bridge: request failed; details are recorded locally. Please try again."
     )
-    assert "Request 1 failed: CapabilityError" in logs
+    assert "Request 1 failed: CapabilityError (denied)" in logs
     assert not calls
