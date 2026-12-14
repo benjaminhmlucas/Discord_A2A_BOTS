@@ -256,7 +256,8 @@ class Bridge:
 
     async def handle(self, message):
         deadline = time.monotonic() + self.config["total_request_seconds"]
-        task = asyncio.create_task(self._handle(message, deadline))
+        progress = {"stage": "prepare"}
+        task = asyncio.create_task(self._handle(message, deadline, progress))
         try:
             done, _ = await asyncio.wait({task}, timeout=self.config["total_request_seconds"])
             if done and time.monotonic() < deadline:
@@ -268,12 +269,16 @@ class Bridge:
             self.health.update(
                 last_error="TotalDeadline", requests_failed=self.health["requests_failed"] + 1
             )
-            self.record_outcome("timeout", "TotalDeadline")
+            outcome = "delivery_unknown" if progress["stage"] == "deliver" else "timeout"
+            self.record_outcome(outcome, "TotalDeadline")
             self.write_health()
-            self.log(f"Request {message.id} exceeded total deadline")
+            self.log(f"Request {message.id} exceeded total deadline ({outcome})")
             await self.send(
                 message.channel,
-                "Bridge: total request deadline reached; please try again.",
+                "Bridge: total request deadline reached while posting the reply; "
+                "check the channel before trying again."
+                if outcome == "delivery_unknown" and self.phase1()
+                else "Bridge: total request deadline reached; please try again.",
                 message,
             )
         except asyncio.CancelledError:
@@ -282,7 +287,8 @@ class Bridge:
                 await task
             raise
 
-    async def _handle(self, message, deadline):
+    async def _handle(self, message, deadline, progress=None):
+        progress = {"stage": "prepare"} if progress is None else progress
         owner_dm = owner_memory_dm(message, self.bot_id, self.config)
         if not eligible_sender(message, self.bot_id, self.config) and not owner_dm:
             return
@@ -364,7 +370,6 @@ class Bridge:
         self.pending += 1
         acquired, destination = False, message.channel
         budget_started = False
-        stage = "prepare"
         reservation = None
         try:
             reservation = self.state.reserve_request(
@@ -418,11 +423,11 @@ class Bridge:
                 else (self.root / self.config["public_context_file"]).read_text(encoding="utf-8")
             )
             if not direct:
-                stage = "privacy"
+                progress["stage"] = "privacy"
                 context, public_context = await asyncio.to_thread(
                     self.privacy.filter_many, context, public_context
                 )
-                stage = "prepare"
+                progress["stage"] = "prepare"
             self.capabilities.refresh_secrets()
             context = self.capabilities.redact(context)
             public_context = self.capabilities.redact(public_context)
@@ -472,7 +477,7 @@ class Bridge:
             if direct_reply is not None:
                 reply = direct_reply
             else:
-                stage = "provider"
+                progress["stage"] = "provider"
                 async with message.channel.typing():
                     provider_budget = min(
                         self.config["request_seconds"], max(0.001, deadline - time.monotonic())
@@ -491,9 +496,9 @@ class Bridge:
                 reply, decision = discussion_reply(reply)
             reply = reply.strip() if direct_reply is not None else STRIP.sub("", reply).strip()
             if not private:
-                stage = "privacy"
+                progress["stage"] = "privacy"
                 reply = await asyncio.to_thread(self.privacy.filter, reply)
-            stage = "deliver"
+            progress["stage"] = "deliver"
             self.capabilities.refresh_secrets()
             reply = self.capabilities.redact(reply)
             reply = reply[:16000]
@@ -557,7 +562,7 @@ class Bridge:
         except Exception as exc:
             if session:
                 self.state.fail(session[0])
-            error_code, outcome, limit_type, resets_at = classify(exc, stage)
+            error_code, outcome, limit_type, resets_at = classify(exc, progress["stage"])
             self.health.update(
                 last_error=error_code, requests_failed=self.health["requests_failed"] + 1
             )

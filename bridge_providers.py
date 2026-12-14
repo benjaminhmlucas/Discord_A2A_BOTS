@@ -313,13 +313,13 @@ def claude_reply(stdout, returncode):
             kind if isinstance(kind, str) and kind in LIMIT_TYPES else "unknown",
             reset_time(limit.get("resetsAt")),
         )
+    if result is not None and result.get("is_error") and result.get("api_error_status") == 429:
+        raise ProviderError("ClaudeBackendError", "rate_limited", "unknown")
     if returncode:
         raise ProviderError(f"ClaudeExit{returncode}")
     if result is None:
         raise ProviderError("ClaudeOutputInvalid")
     if result.get("is_error"):
-        if result.get("api_error_status") == 429:
-            raise ProviderError("ClaudeBackendError", "rate_limited", "unknown")
         raise ProviderError("ClaudeBackendError")
     reply = result.get("result")
     if not isinstance(reply, str) or not reply.strip():

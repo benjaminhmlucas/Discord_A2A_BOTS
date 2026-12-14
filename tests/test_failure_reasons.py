@@ -335,6 +335,21 @@ def test_claude_api_retry_events_do_not_end_the_attempt():
             ("ClaudeBackendError", "rate_limited", "unknown", None),
         ),
         (
+            stream(result_event(is_error=True, api_error_status=429)),
+            1,
+            ("ClaudeBackendError", "rate_limited", "unknown", None),
+        ),
+        (
+            stream(result_event(is_error=False, api_error_status=429)),
+            1,
+            ("ClaudeExit1", "provider_error", None, None),
+        ),
+        (
+            stream(result_event(is_error=True, api_error_status=500)),
+            1,
+            ("ClaudeExit1", "provider_error", None, None),
+        ),
+        (
             stream(result_event(is_error=True, api_error_status=500)),
             0,
             ("ClaudeBackendError", "provider_error", None, None),
@@ -573,6 +588,42 @@ class RuntimeOutcomes(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertEqual(self.outcome()["outcome"], "cancelled")
+
+    async def test_total_deadline_after_delivery_began_is_not_a_provider_timeout(self):
+        original = self.c.send
+        self.c.config["total_request_seconds"] = 1
+        cases = (
+            (1, False, "Bridge: total request deadline reached; please try again."),
+            (
+                2,
+                True,
+                "Bridge: total request deadline reached while posting the reply; "
+                "check the channel before trying again.",
+            ),
+        )
+        for identity, phase1, notice in cases:
+            if phase1:
+                self.enable()
+            posted = asyncio.Event()
+
+            async def stalled_send(destination, text, reference=None, next_bot=None):
+                result = await original(destination, text, reference, next_bot)
+                if text.startswith("A reply"):
+                    posted.set()
+                    await asyncio.Event().wait()
+                return result
+
+            self.c.send = stalled_send
+            logs = []
+            self.c.log = logs.append
+            await self.c.handle(Message(identity, f"<@{C}> hello", self.channel))
+            self.assertTrue(posted.is_set())
+            self.assertEqual(
+                (self.outcome()["code"], self.outcome()["outcome"]),
+                ("TotalDeadline", "delivery_unknown"),
+            )
+            self.assertIn(f"Request {identity} exceeded total deadline (delivery_unknown)", logs)
+            self.assertEqual(self.channel.sent[-1][0].content, notice)
 
     async def test_offline_next_participant_is_named_only_with_phase1(self):
         (self.root / "runtime_state" / f"health_{A}.json").unlink()
