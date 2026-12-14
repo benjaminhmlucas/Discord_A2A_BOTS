@@ -8,6 +8,6 @@ For a discussion, SQLite stores content-free transaction metadata. The next conn
 
 Codex and Claude run isolated CLI subprocesses; Gemini uses bounded HTTP requests. Windows process protection prevents duplicate identities in the same checkout and terminates inherited descendants when a bot process exits.
 
-PM2 supervises the bots, aggregate log manager and independent health monitor. Direct logs rotate before their byte limit. PM2 output rotates through pm2-logrotate; aggregate cleanup covers only configured top-level log scopes. Health includes connected identities, heartbeat freshness, provider failures, log-manager freshness, the Boolean parser fix and disk headroom.
+PM2 supervises the bots, aggregate log manager and independent health monitor. Direct logs rotate before their byte limit. PM2 output rotates through pm2-logrotate; aggregate cleanup covers only configured top-level log scopes. Health includes connected identities, heartbeat freshness, provider failures with their [reasons](failure-reasons.md), log-manager freshness, the Boolean parser fix and disk headroom.
 
 This template deliberately excludes legacy listeners, unrelated integrations, nightly posting tasks, live diagnostics, personal memory, historical logs and repair backups.

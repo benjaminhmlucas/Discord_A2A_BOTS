@@ -53,6 +53,46 @@ DISCUSSION_CONTROL = (
 )
 
 
+STAGE_OUTCOMES = {
+    "prepare": "bridge_error",
+    "privacy": "privacy_refused",
+    "deliver": "delivery_unknown",
+}
+
+
+class ReservationExpired(TimeoutError):
+    pass
+
+
+def classify(exc, stage):
+    if isinstance(exc, ProviderError):
+        return exc.code, exc.reason, exc.limit_type, exc.resets_at
+    code = type(exc).__name__
+    if isinstance(exc, ReservationExpired):
+        return code, "admission_limited", None, None
+    if isinstance(exc, CapabilityError):
+        return code, "denied", None, None
+    if stage == "provider":
+        return code, "timeout" if isinstance(exc, TimeoutError) else "provider_error", None, None
+    return code, STAGE_OUTCOMES[stage], None, None
+
+
+def failure_notice(name, reason, resets_at):
+    when = f" It resets <t:{resets_at}:R>." if resets_at else ""
+    if reason == "usage_limited":
+        return f"Bridge: {name} reached its provider usage limit.{when} Please try again later."
+    if reason == "rate_limited":
+        return f"Bridge: {name} is rate limited by its provider.{when} Please try again shortly."
+    if reason == "timeout":
+        return "Bridge: request timed out; please try again."
+    if reason == "admission_limited":
+        return "Bridge: request limit reached; wait before trying again."
+    return (
+        f"Bridge: {name} could not complete the request ({reason}); "
+        "details are recorded locally. Please try again."
+    )
+
+
 def discussion_reply(text):
     fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text.strip(), re.S | re.I)
     try:
@@ -115,8 +155,25 @@ class Bridge:
             "active_message_id": None,
             "requests_ok": 0,
             "requests_failed": 0,
+            "last_outcome": None,
         }
         self.background = None
+
+    def phase1(self):
+        return self.config.get("collaboration", {}).get("phase1", False) is True
+
+    def record_outcome(self, outcome, code=None, limit_type=None, resets_at=None):
+        self.health["last_outcome"] = {
+            "outcome": outcome,
+            "code": code,
+            "limit_type": limit_type,
+            "resets_at": resets_at,
+            "at": time.time(),
+        }
+
+    def reject(self, message, outcome):
+        self.record_outcome(outcome)
+        self.log(f"Request {message.id} rejected: {outcome}")
 
     def write_health(self):
         self.health.update(timestamp=time.time(), ready=self.client.is_ready(), queued=self.pending)
@@ -199,7 +256,8 @@ class Bridge:
 
     async def handle(self, message):
         deadline = time.monotonic() + self.config["total_request_seconds"]
-        task = asyncio.create_task(self._handle(message, deadline))
+        progress = {"stage": "prepare"}
+        task = asyncio.create_task(self._handle(message, deadline, progress))
         try:
             done, _ = await asyncio.wait({task}, timeout=self.config["total_request_seconds"])
             if done and time.monotonic() < deadline:
@@ -211,11 +269,16 @@ class Bridge:
             self.health.update(
                 last_error="TotalDeadline", requests_failed=self.health["requests_failed"] + 1
             )
+            outcome = "delivery_unknown" if progress["stage"] == "deliver" else "timeout"
+            self.record_outcome(outcome, "TotalDeadline")
             self.write_health()
-            self.log(f"Request {message.id} exceeded total deadline")
+            self.log(f"Request {message.id} exceeded total deadline ({outcome})")
             await self.send(
                 message.channel,
-                "Bridge: total request deadline reached; please try again.",
+                "Bridge: total request deadline reached while posting the reply; "
+                "check the channel before trying again."
+                if outcome == "delivery_unknown" and self.phase1()
+                else "Bridge: total request deadline reached; please try again.",
                 message,
             )
         except asyncio.CancelledError:
@@ -224,7 +287,8 @@ class Bridge:
                 await task
             raise
 
-    async def _handle(self, message, deadline):
+    async def _handle(self, message, deadline, progress=None):
+        progress = {"stage": "prepare"} if progress is None else progress
         owner_dm = owner_memory_dm(message, self.bot_id, self.config)
         if not eligible_sender(message, self.bot_id, self.config) and not owner_dm:
             return
@@ -275,9 +339,11 @@ class Bridge:
         except WorkDenied as denied:
             if session:
                 self.state.fail(session[0])
+            self.reject(message, "denied")
             await self.send(message.channel, str(denied), message)
             return
         except CapabilityError:
+            self.reject(message, "denied")
             await self.send(
                 message.channel,
                 "Bridge: capability request denied; check configuration and command arguments.",
@@ -296,6 +362,7 @@ class Bridge:
         if self.pending >= self.config["queue_capacity"]:
             if session:
                 self.state.fail(session[0])
+            self.reject(message, "admission_limited")
             await self.send(
                 message.channel, "Bridge: queue full; please try again shortly.", message
             )
@@ -311,6 +378,7 @@ class Bridge:
             if reservation is None:
                 if session:
                     self.state.fail(session[0])
+                self.reject(message, "admission_limited")
                 await self.send(
                     message.channel,
                     "Bridge: request limit reached; wait before trying again.",
@@ -355,9 +423,11 @@ class Bridge:
                 else (self.root / self.config["public_context_file"]).read_text(encoding="utf-8")
             )
             if not direct:
+                progress["stage"] = "privacy"
                 context, public_context = await asyncio.to_thread(
                     self.privacy.filter_many, context, public_context
                 )
+                progress["stage"] = "prepare"
             self.capabilities.refresh_secrets()
             context = self.capabilities.redact(context)
             public_context = self.capabilities.redact(public_context)
@@ -373,7 +443,7 @@ class Bridge:
             direct_reply = None
             if capability is not None:
                 if not self.state.start_request(reservation):
-                    raise asyncio.TimeoutError("Capability reservation expired")
+                    raise ReservationExpired("Capability reservation expired")
                 budget_started = True
                 result = await self.capabilities.execute(capability, self.privacy)
                 if direct:
@@ -407,6 +477,7 @@ class Bridge:
             if direct_reply is not None:
                 reply = direct_reply
             else:
+                progress["stage"] = "provider"
                 async with message.channel.typing():
                     provider_budget = min(
                         self.config["request_seconds"], max(0.001, deadline - time.monotonic())
@@ -414,7 +485,7 @@ class Bridge:
 
                     async def invoke_provider():
                         if not budget_started and not self.state.start_request(reservation):
-                            raise asyncio.TimeoutError("Provider reservation expired")
+                            raise ReservationExpired("Provider reservation expired")
                         return await self.provider(prompt, work=work)
 
                     reply = await asyncio.wait_for(invoke_provider(), provider_budget)
@@ -425,7 +496,9 @@ class Bridge:
                 reply, decision = discussion_reply(reply)
             reply = reply.strip() if direct_reply is not None else STRIP.sub("", reply).strip()
             if not private:
+                progress["stage"] = "privacy"
                 reply = await asyncio.to_thread(self.privacy.filter, reply)
+            progress["stage"] = "deliver"
             self.capabilities.refresh_secrets()
             reply = self.capabilities.redact(reply)
             reply = reply[:16000]
@@ -447,6 +520,14 @@ class Bridge:
                 elif decision == "invalid":
                     suffix = "\n\n_(Discussion stopped: invalid participant control response; no further handoff.)_"
                     self.log(f"Request {message.id} discussion control invalid; stopped")
+                elif session[1] > 1 and candidate != self.bot_id:
+                    self.log(f"Request {message.id} next participant unavailable: bot_offline")
+                    who = NAMES.get(candidate, "the next participant")
+                    suffix = (
+                        f"\n\n_(Discussion stopped: {who} is offline.)_"
+                        if self.phase1()
+                        else "\n\n_(Discussion stopped: next participant is unavailable.)_"
+                    )
                 elif session[1] > 1:
                     suffix = "\n\n_(Discussion stopped: next participant is unavailable.)_"
                 else:
@@ -471,23 +552,28 @@ class Bridge:
                 last_error=None,
                 requests_ok=self.health["requests_ok"] + 1,
             )
+            self.record_outcome("invalid_control" if decision == "invalid" else "completed")
             self.log(f"Request {message.id} completed ({len(reply)} characters), private={private}")
         except asyncio.CancelledError:
             if session:
                 self.state.fail(session[0])
+            self.record_outcome("cancelled")
             raise
         except Exception as exc:
             if session:
                 self.state.fail(session[0])
-            error_code = exc.code if isinstance(exc, ProviderError) else type(exc).__name__
+            error_code, outcome, limit_type, resets_at = classify(exc, progress["stage"])
             self.health.update(
                 last_error=error_code, requests_failed=self.health["requests_failed"] + 1
             )
-            self.log(f"Request {message.id} failed: {error_code}")
-            if isinstance(exc, asyncio.TimeoutError):
-                notice = "Bridge: request timed out; please try again."
-            elif memory_request and isinstance(exc, CapabilityError):
+            self.record_outcome(outcome, error_code, limit_type, resets_at)
+            self.log(f"Request {message.id} failed: {error_code} ({outcome})")
+            if memory_request and isinstance(exc, CapabilityError):
                 notice = f"Bridge: memory request refused ({exc})."
+            elif self.phase1():
+                notice = failure_notice(NAMES.get(self.bot_id, "This bot"), outcome, resets_at)
+            elif isinstance(exc, asyncio.TimeoutError):
+                notice = "Bridge: request timed out; please try again."
             else:
                 notice = "Bridge: request failed; details are recorded locally. Please try again."
             try:
