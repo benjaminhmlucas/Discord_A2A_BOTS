@@ -1,5 +1,3 @@
-"""Transactional, content-free handoff and duplicate-message state."""
-
 import re
 import secrets
 import sqlite3
@@ -10,6 +8,7 @@ from pathlib import Path
 MARKER = re.compile(r"`?\[bridge:([a-f0-9]{32}):([a-f0-9]{32}):(\d{1,2})\]`?\s*$")
 START = re.compile(r"^/?discuss(?:\s+(\d{1,6}))?(?:\s*:\s*|\s+|$)(.*)$", re.I | re.S)
 STRIP = re.compile(r"(?:<@!?\d+>\s*)?`?\[(?:discuss|bridge):[^\]\n]*\]`?", re.I)
+IMPORT_LEGACY_ATTEMPTS_AS_SPENT = "INSERT INTO provider_budget SELECT 'legacy:' || rowid, bot, at, at+86400, 1 FROM request_budget"
 
 
 class State:
@@ -34,11 +33,7 @@ class State:
             if db.execute(
                 "INSERT OR IGNORE INTO quota_migrations VALUES ('provider-budget-v1')"
             ).rowcount:
-                # Legacy attempts cannot be distinguished from actual calls. Import
-                # them once as spent quota, preserving limits across an upgrade.
-                db.execute(
-                    "INSERT INTO provider_budget SELECT 'legacy:' || rowid, bot, at, at+86400, 1 FROM request_budget"
-                )
+                db.execute(IMPORT_LEGACY_ATTEMPTS_AS_SPENT)
 
     @contextmanager
     def connect(self):
@@ -65,7 +60,6 @@ class State:
             )
 
     def reserve_request(self, bot, author):
-        """Count admission rate and reserve daily capacity atomically before queueing."""
         now = time.time()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -97,8 +91,23 @@ class State:
             )
             return reservation
 
+    def exhausted(self, bot):
+        now = time.time()
+        with self.connect() as db:
+            minute = db.execute(
+                "SELECT count(*) FROM request_budget WHERE bot=? AND at>?", (bot, now - 60)
+            ).fetchone()[0]
+            day = db.execute(
+                "SELECT count(*) FROM provider_budget WHERE bot=? AND "
+                "((started=1 AND at>?) OR (started=0 AND expires>?))",
+                (bot, now - 86400, now),
+            ).fetchone()[0]
+        return (
+            minute >= self.config["bot_requests_per_minute"]
+            or day >= self.config["bot_requests_per_day"]
+        )
+
     def start_request(self, reservation):
-        """Spend when starting a provider or capability attempt; never revive an expired reservation."""
         now = time.time()
         with self.connect() as db:
             return (
@@ -110,7 +119,6 @@ class State:
             )
 
     def release_request(self, reservation):
-        """Unused capacity is refundable; started provider/capability attempts remain charged."""
         with self.connect() as db:
             db.execute("DELETE FROM provider_budget WHERE id=? AND started=0", (reservation,))
 

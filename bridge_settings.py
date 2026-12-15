@@ -70,13 +70,22 @@ def validate_runtime_config(
             raise ValueError(f"Invalid request limit: {key}")
     if type(config.get("allow_work", False)) is not bool:
         raise ValueError("allow_work must be a Boolean")
-    collaboration = config.setdefault("collaboration", {"phase1": False})
+    collaboration = config.get("collaboration", {"phase1": False})
     if (
         not isinstance(collaboration, dict)
-        or set(collaboration) != {"phase1"}
+        or not {"phase1"} <= set(collaboration) <= {"phase1", "usage_ttl_seconds"}
         or type(collaboration["phase1"]) is not bool
     ):
-        raise ValueError("collaboration must contain only the Boolean phase1")
+        raise ValueError(
+            "collaboration must contain the Boolean phase1 and optionally usage_ttl_seconds"
+        )
+    collaboration = {"usage_ttl_seconds": 600, **collaboration}
+    if (
+        type(collaboration["usage_ttl_seconds"]) is not int
+        or not 60 <= collaboration["usage_ttl_seconds"] <= 86400
+    ):
+        raise ValueError("usage_ttl_seconds must be an integer from 60 to 86400")
+    config["collaboration"] = collaboration
     if set(ids) != identities:
         raise ValueError(
             "Bot identities differ from the launch configuration; restart after changes"

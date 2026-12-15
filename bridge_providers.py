@@ -12,6 +12,7 @@ from pathlib import Path
 import aiohttp
 
 from bridge_contracts import LIMIT_TYPES, ProviderError, reset_time
+from bridge_usage import Reply, claude_observation
 from bridge_settings import ROOT, local_path, local_settings, config_path, read_identity_config
 from bridge_runtime_credentials import RuntimeCredentials, legacy, native_names
 import shutil
@@ -292,7 +293,7 @@ class Gemini:
 def claude_reply(stdout, returncode):
     if len(stdout) > CLAUDE_OUTPUT_LIMIT:
         raise ProviderError("ClaudeOutputInvalid")
-    result, limit = None, None
+    result, limit, usage = None, None, {}
     for line in stdout.splitlines():
         try:
             event = json.loads(line)
@@ -303,6 +304,9 @@ def claude_reply(stdout, returncode):
         if event.get("type") == "rate_limit_event":
             info = event.get("rate_limit_info")
             limit = info if isinstance(info, dict) and info.get("status") == "rejected" else None
+            observation = claude_observation(info)
+            if observation is not None:
+                usage[observation.window] = observation
         elif event.get("type") == "result":
             result = event
     if limit is not None and (returncode or result is None or result.get("is_error")):
@@ -324,7 +328,7 @@ def claude_reply(stdout, returncode):
     reply = result.get("result")
     if not isinstance(reply, str) or not reply.strip():
         raise ProviderError("EmptyClaudeResponse")
-    return reply.strip()
+    return Reply(reply.strip(), tuple(usage.values()))
 
 
 async def claude(prompt, work=False):

@@ -39,7 +39,7 @@ Rejections before a request starts (`admission_limited`, `denied`) do not count 
 
 ## Configuration
 
-`collaboration` must be exactly `{"phase1": false}` or `{"phase1": true}`, and defaults to off. With it on, failure notices name the bot and reason, for example "CodexBot reached its provider usage limit. It resets in 2 hours." (rendered by Discord from the reset time), a stopped discussion names the participant that is offline, and a total deadline reached while posting asks the user to check the channel before trying again.
+`collaboration.phase1` must be a Boolean and defaults to off. With it on, failure notices name the bot and reason, for example "CodexBot reached its provider usage limit. It resets in 2 hours." (rendered by Discord from the reset time), a stopped discussion names each participant that could not take the next turn and why, and a total deadline reached while posting asks the user to check the channel before trying again. Usage limits also feed handoff eligibility; see [usage-eligibility.md](usage-eligibility.md).
 
 ## Tests
 

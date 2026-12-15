@@ -416,13 +416,31 @@ def test_collaboration_flag_defaults_off_and_rejects_other_shapes():
         (fixtures.Path(fixtures.__file__).parent / "fixtures/bridge_config.json").read_text()
     )
     config.pop("collaboration", None)
-    assert validate_runtime_config(config)["collaboration"] == {"phase1": False}
+    assert validate_runtime_config(config)["collaboration"] == {
+        "phase1": False,
+        "usage_ttl_seconds": 600,
+    }
     for value in ({"phase1": 1}, {"phase1": True, "phase2": True}, [], {"enabled": True}):
-        with pytest.raises(ValueError, match="collaboration must contain only"):
+        with pytest.raises(ValueError, match="collaboration must contain the Boolean phase1"):
             validate_runtime_config({**config, "collaboration": value})
     assert validate_runtime_config({**config, "collaboration": {"phase1": True}})[
         "collaboration"
-    ] == {"phase1": True}
+    ] == {"phase1": True, "usage_ttl_seconds": 600}
+    for ttl in (59, 86401, True, 600.0, "600"):
+        with pytest.raises(ValueError, match="usage_ttl_seconds must be an integer"):
+            validate_runtime_config(
+                {**config, "collaboration": {"phase1": True, "usage_ttl_seconds": ttl}}
+            )
+    original = {"phase1": False, "usage_ttl_seconds": 60}
+    assert validate_runtime_config({**config, "collaboration": original})["collaboration"] == (
+        original
+    )
+    assert (
+        validate_runtime_config({**config, "collaboration": {"phase1": False}})["collaboration"][
+            "usage_ttl_seconds"
+        ]
+        == 600
+    )
 
 
 def test_health_monitor_reports_reason_with_the_error(tmp_path, monkeypatch):
@@ -635,7 +653,9 @@ class RuntimeOutcomes(unittest.IsolatedAsyncioTestCase):
                 "_(Discussion stopped: next participant is unavailable.)_"
             )
         )
-        self.assertIn("Request 1 next participant unavailable: bot_offline", logs)
+        self.assertIn(
+            f"Request 1 next participant {runtime.NAMES.get(A, A)} skipped: bot_offline", logs
+        )
         self.enable()
         await self.c.handle(Message(2, f"<@{C}> /discuss 3 topic", self.channel))
         name = runtime.NAMES.get(A, "the next participant")

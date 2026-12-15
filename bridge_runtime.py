@@ -29,6 +29,7 @@ from bridge_capabilities import Capabilities, ToolListRequest
 from bridge_http import CapabilityError
 from bridge_memory import MemoryRequest
 from bridge_state import START, STRIP, State
+from bridge_usage import DEFAULT_TTL, LIMIT_REASONS, Observation, Usage, choose
 
 ROOT = Path(__file__).resolve().parent
 NAMES = {
@@ -93,6 +94,22 @@ def failure_notice(name, reason, resets_at):
     )
 
 
+def blocked_text(blocked):
+    parts = []
+    for bot, reason, until in blocked:
+        name = NAMES.get(bot, "A participant")
+        when = f" (resets <t:{until}:R>)" if until else ""
+        if reason == "bot_offline":
+            parts.append(f"{name} is offline")
+        elif reason == "usage_limited":
+            parts.append(f"{name} reached its usage limit{when}")
+        elif reason == "rate_limited":
+            parts.append(f"{name} is rate limited{when}")
+        else:
+            parts.append(f"{name} reached its local request limit")
+    return "; ".join(parts)
+
+
 def discussion_reply(text):
     fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text.strip(), re.S | re.I)
     try:
@@ -146,6 +163,10 @@ class Bridge:
             else state
         )
         self.privacy = Privacy(memory_dir) if privacy is None else privacy
+        self.usage = Usage(
+            self.state.path,
+            self.config.get("collaboration", {}).get("usage_ttl_seconds", DEFAULT_TTL),
+        )
         self.capabilities = Capabilities(self.config, self.log, self.root)
         self.lock, self.pending = asyncio.Lock(), 0
         self.health = {
@@ -176,7 +197,12 @@ class Bridge:
         self.log(f"Request {message.id} rejected: {outcome}")
 
     def write_health(self):
-        self.health.update(timestamp=time.time(), ready=self.client.is_ready(), queued=self.pending)
+        self.health.update(
+            timestamp=time.time(),
+            ready=self.client.is_ready(),
+            queued=self.pending,
+            usage=self.usage.eligibility(self.bot_id).summary(),
+        )
         path = self.root / "runtime_state" / f"health_{self.bot_id}.json"
         write_health(path, self.health)
 
@@ -218,6 +244,18 @@ class Bridge:
             return health["ready"] and time.time() - health["timestamp"] < 35
         except (OSError, ValueError, KeyError):
             return False
+
+    def next_participant(self):
+        roster = self.config["enabled_bots"]
+        start = roster.index(self.bot_id)
+        order = [roster[(start + step) % len(roster)] for step in range(1, len(roster))]
+        if not order:
+            return None, []
+        if not self.phase1():
+            if self.available(order[0]):
+                return order[0], []
+            return None, [(order[0], "bot_offline", None)]
+        return choose(order, self.available, self.usage.eligibility, self.state.exhausted)
 
     async def send(self, destination, text, reference=None, next_bot=None):
         kwargs = {
@@ -489,6 +527,7 @@ class Bridge:
                         return await self.provider(prompt, work=work)
 
                     reply = await asyncio.wait_for(invoke_provider(), provider_budget)
+                self.usage.succeeded(self.bot_id, getattr(reply, "usage", ()), "reply")
             if not isinstance(reply, str) or not reply.strip():
                 raise RuntimeError("Provider returned no text")
             decision = "continue"
@@ -504,12 +543,15 @@ class Bridge:
             reply = reply[:16000]
             next_bot, suffix = None, ""
             if session:
-                roster = self.config["enabled_bots"]
-                candidate = roster[(roster.index(self.bot_id) + 1) % len(roster)]
-                healthy = candidate != self.bot_id and self.available(candidate)
-                next_bot = (
-                    candidate if decision == "continue" and session[1] > 1 and healthy else None
+                next_bot, blocked = (
+                    self.next_participant()
+                    if decision == "continue" and session[1] > 1
+                    else (None, [])
                 )
+                for bot, reason, _ in blocked:
+                    self.log(
+                        f"Request {message.id} next participant {NAMES.get(bot, bot)} skipped: {reason}"
+                    )
                 marker = self.state.advance(session[0], self.bot_id, next_bot)
                 if marker:
                     suffix = f"\n\n<@{next_bot}> {marker}"
@@ -520,11 +562,9 @@ class Bridge:
                 elif decision == "invalid":
                     suffix = "\n\n_(Discussion stopped: invalid participant control response; no further handoff.)_"
                     self.log(f"Request {message.id} discussion control invalid; stopped")
-                elif session[1] > 1 and candidate != self.bot_id:
-                    self.log(f"Request {message.id} next participant unavailable: bot_offline")
-                    who = NAMES.get(candidate, "the next participant")
+                elif blocked and next_bot is None:
                     suffix = (
-                        f"\n\n_(Discussion stopped: {who} is offline.)_"
+                        f"\n\n_(Discussion stopped: {blocked_text(blocked)}.)_"
                         if self.phase1()
                         else "\n\n_(Discussion stopped: next participant is unavailable.)_"
                     )
@@ -567,6 +607,12 @@ class Bridge:
                 last_error=error_code, requests_failed=self.health["requests_failed"] + 1
             )
             self.record_outcome(outcome, error_code, limit_type, resets_at)
+            if outcome in LIMIT_REASONS:
+                self.usage.record(
+                    self.bot_id,
+                    [Observation(limit_type or "unknown", "rejected", None, resets_at, outcome)],
+                    "failure",
+                )
             self.log(f"Request {message.id} failed: {error_code} ({outcome})")
             if memory_request and isinstance(exc, CapabilityError):
                 notice = f"Bridge: memory request refused ({exc})."
