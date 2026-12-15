@@ -1,5 +1,3 @@
-"""Real PM2 daemon and logrotate integration; only Discord/AI consumers are fixture processes."""
-
 import gzip
 import json
 import os
@@ -45,7 +43,6 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
         env[name] = "synthetic-pm2-integration-only"
 
     def command(args, custom=env, timeout=90):
-        # Real daemon descendants cannot hold an output-capture pipe open on Windows.
         with (
             tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as stdout,
             tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as stderr,
@@ -98,7 +95,7 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
         shutil.copyfile(root / "dependencies/pm2/package-lock.json", prefix / "package-lock.json")
         command([native.NODE, npm, "ci", "--prefix", prefix, "--no-audit", "--no-fund"])
     module = prefix / "node_modules/pm2"
-    assert json.loads((module / "package.json").read_text())["version"] == "7.1.2"
+    assert json.loads((module / "package.json").read_text())["version"] == "7.1.4"
     cli = module / "bin/pm2"
     settings = json.loads((root / "local_settings.json").read_text())
     settings["node_executable"] = native.NODE
@@ -157,7 +154,6 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
         first_pid = int((root / ".pm2/pm2.pid").read_text())
         second_pid = int((root / "second-daemon/pm2.pid").read_text())
         assert first_pid != second_pid
-        # This wrapper runs six independently bounded PM2 commands plus npm.
         command([native.POWERSHELL, "-NoProfile", "-File", root / "scripts/start.ps1"], timeout=900)
         assert not (root / ".pm2/dump.pm2").exists()
         names = {row["name"] for row in processes()}
@@ -170,7 +166,6 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
             "pm2-logrotate",
         }
         assert processes(other) == []
-        # The opt-in adapter must not change ordinary monitoring after an upgrade.
         monitoring = env.copy()
         monitoring.pop("BOTBRIDGE_PM2_METADATA_ONLY")
         monitored = processes(monitoring)
@@ -203,9 +198,7 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
         for archive in archives:
             assert b"SYNTHETIC-REAL-PM2-TEST" in gzip.decompress(archive.read_bytes())
         rows = {row["name"]: row for row in processes()}
-        # PM2 7.1.2 unconditionally applies the delay's display label even when
-        # stop_exit_codes prevents creating a restart task. Check actual behavior.
-        assert rows["claudebot"]["pm2_env"]["status"] in ("stopped", "waiting restart")
+        assert rows["claudebot"]["pm2_env"]["status"] == "stopped"
         assert rows["claudebot"]["pid"] == 0
         assert rows["claudebot"]["pm2_env"]["exit_code"] == 103
         assert rows["claudebot"]["pm2_env"]["restart_time"] == 0
@@ -217,19 +210,17 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
         assert rows["botbridge-log-manager"]["pm2_env"]["status"] == "online"
         assert json.loads((root / "log_management_state.json").read_text())["status"] == "ok"
         nested = root / ".pm2/modules/pm2-logrotate/node_modules/pm2/package.json"
-        assert json.loads(nested.read_text())["version"] == "7.1.2"
+        assert json.loads(nested.read_text())["version"] == "7.1.4"
         npm = str(Path(native.NODE).parent / "node_modules/npm/bin/npm-cli.js")
         for destination in (prefix, root / ".pm2/modules/pm2-logrotate"):
             audit = json.loads(
                 command([native.NODE, npm, "audit", "--prefix", destination, "--json"])
             )
             assert audit["metadata"]["vulnerabilities"]["total"] == 0
-        # Reinstallation deletes the module prefix upstream. The override policy
-        # must be applied again before npm resolves the new dependency graph.
         pm2("install", "pm2-logrotate@3.0.1")
         command([python, root / "scripts/fix_logrotate.py"])
         pm2("restart", "pm2-logrotate")
-        assert json.loads(nested.read_text())["version"] == "7.1.2"
+        assert json.loads(nested.read_text())["version"] == "7.1.4"
         pm2("start", "codexbot")
         pm2("save")
         assert {
@@ -240,7 +231,7 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
         assert {row["name"] for row in processes()} == names
         assert processes(other) == []
         receipt = {
-            "real_pm2_version": "7.1.2",
+            "real_pm2_version": "7.1.4",
             "installed_logrotate_version": "3.0.1",
             "isolated_daemons": 2,
             "distinct_rpc_sockets": True,
@@ -255,7 +246,6 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
         }
     finally:
         for custom in reversed(active):
-            # Addresses were verified before launch; this controls only our own daemons.
             pm2("kill", custom=custom)
         assert not (root / ".pm2/pm2.pid").exists()
         assert not (root / "second-daemon/pm2.pid").exists()

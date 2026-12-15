@@ -1,5 +1,3 @@
-"""Testable setup/start orchestration. Every command uses this checkout's paths."""
-
 import argparse
 import importlib
 import os
@@ -14,8 +12,6 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 creation_flags = importlib.import_module("scripts.console_windows").creation_flags
 
-# PM2 7.1.2 global options, used only to select the metadata optimization.
-# Unknown options fall back to normal PM2 behavior; argv is always forwarded intact.
 PM2_SWITCHES = set(
     """
 -v --version -s --silent -m --mini-list --time --disable-logs -a --update-env
@@ -64,7 +60,6 @@ def pm2_command(arguments):
 
 
 def stop_command(proc):
-    """Stop only this command's live process tree; never address a daemon by name."""
     if proc.poll() is not None:
         return
     if os.name == "nt":
@@ -91,7 +86,6 @@ def stop_command(proc):
 
 def run(command, root, env, timeout=120):
     command = [str(arg) for arg in command]
-    # Inherit output streams: descendants cannot hold a communicate() capture pipe open.
     proc = subprocess.Popen(
         command,
         cwd=root,
@@ -118,7 +112,6 @@ def manage(action, root=ROOT, pm2_args=(), console=None):
     root = Path(root).resolve()
     env = os.environ.copy()
     if console is not None:
-        # An explicit choice for this command only; never persisted globally.
         env["BOTBRIDGE_SHOW_CONSOLE"] = "1" if console else "0"
     env["PM2_HOME"] = str(root / ".pm2")
     env["NODE_OPTIONS"] = "--require=" + json.dumps(str(root / "scripts/pm2_namespace.cjs"))
@@ -141,9 +134,6 @@ def manage(action, root=ROOT, pm2_args=(), console=None):
     entry = entry if entry.is_absolute() else root / entry
     if not Path(node).is_file() or not entry.is_file():
         raise RuntimeError("Configure Node and install the checkout-local PM2 CLI before starting")
-    # Direct Node invocation preserves paths containing spaces or shell metacharacters.
-    # Management needs identities/status, not potentially blocking Windows WMI metrics.
-    # Explicit opt-in also covers module clients; normal operator monitoring is unchanged.
     if action == "start" or (
         pm2_command(pm2_args)
         in (

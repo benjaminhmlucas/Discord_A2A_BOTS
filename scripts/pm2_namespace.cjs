@@ -1,20 +1,17 @@
-// Scope every PM2 copy (including module dependencies) to this PM2_HOME on Windows.
-// PM2 7.1.2 otherwise replaces home-relative sockets with fixed global named pipes.
 const Module = require('node:module');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 function validate(root) {
   const metadata = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-  if (metadata.name !== 'pm2' || metadata.version !== '7.1.2')
-    throw new Error('Unsupported PM2 package; this namespace adapter requires pm2@7.1.2');
+  if (metadata.name !== 'pm2' || metadata.version !== '7.1.4')
+    throw new Error('Unsupported PM2 package; this namespace adapter requires pm2@7.1.4');
 }
 const load = Module._load;
 Module._load = function (request, parent, isMain) {
   const value = load.apply(this, arguments);
   if (request === 'child_process' && parent && parent.filename.endsWith(path.join('pm2', 'lib', 'API', 'Modules', 'NPM.js'))) {
     validate(path.resolve(path.dirname(parent.filename), '../../..'));
-    // PM2's npm.cmd shell invocation loses quoting for spaces and ampersands.
     return { ...value, spawn(command, args, options) {
       const windowsHide = process.env.BOTBRIDGE_SHOW_CONSOLE !== '1';
       const npm = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
@@ -56,8 +53,6 @@ Module._load = function (request, parent, isMain) {
   if (path.basename(file) === 'ActionMethods.js' && path.basename(path.dirname(file)) === 'God' &&
       path.basename(path.resolve(path.dirname(file), '../..')) === 'pm2') {
     validate(path.resolve(path.dirname(file), '../..'));
-    // Recovery needs service identity/status, not WMI CPU/memory measurements.
-    // Keep normal monitoring unchanged; only an explicit RPC flag takes this path.
     return function (God) {
       value(God);
       const monitor = God.getMonitorData;
