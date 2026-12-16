@@ -18,7 +18,9 @@ The Claude field meanings come from the event schema in the pinned Claude Code C
 
 ## Merge rules
 
-- A new observation for a window replaces the old one. If it omits utilization or the reset time, a fresh earlier value with the same status is kept, so missing fields never erase a known value.
+- A new observation for a window replaces the old one. If it omits utilization, a fresh earlier value with the same status is kept. If it omits the reset time, an earlier reset with the same status is kept while it is still in the future, however old the row is. A reset time that has already passed is discarded, so a repeated rejection falls back to backoff instead of being treated as already reset. Missing fields never erase a known value.
+- Several Claude events for the same window in one response are merged the same way before they are stored, so a later event without utilization does not drop the value an earlier one reported.
+- Numbers that are out of range, including integers too large for a float, are treated as missing. They never cause a valid reply to be discarded.
 - Repeated rejections of the same window add a strike.
 - `allowed` and `warning` rows expire after `usage_ttl_seconds` (default 600). An expired row means `unknown`, never "nothing used".
 
@@ -46,7 +48,7 @@ With phase1 on, the bridge walks the roster in order, starting after the bot tha
 3. If every remaining bot is in `warning`, the one with the lowest known utilization takes it; unknown utilization counts as highest, and ties keep roster order.
 4. If no bot qualifies, the discussion stops with a notice naming each participant and why, for example: "_(Discussion stopped: CodexBot reached its usage limit (resets in 2 hours); AntigravityBot is offline.)_", with Discord rendering the reset time.
 
-Each skipped participant is logged as `Request <id> next participant <name> skipped: <reason>`. A warning never interrupts a turn already running. Replacing a bot that fails during its own turn is a later Phase 1 change.
+Each skipped participant is logged as `Request <id> next participant <name> skipped: <reason>`, where the reason is `bot_offline`, `admission_limited`, `usage_limited`, `rate_limited` or `usage_warning`. A warning never interrupts a turn already running. Replacing a bot that fails during its own turn is a later Phase 1 change.
 
 ## Health
 
@@ -60,8 +62,8 @@ Each health file has a `usage` object for its bot: `state`, `reason` (for `limit
 
 | Criterion | Tests |
 |---|---|
-| Missing, null, stale, sparse or malformed data yields unknown and never erases a known restriction | `tests/test_usage.py`: `test_sparse_updates_merge_and_never_erase_a_known_value`, `test_eligibility_states`, `test_claude_observation_maps_the_cli_schema`, `test_observation_rejects_invalid_fields`, `test_fraction_rejects_non_numbers` |
-| A reset makes a bot eligible again; rechecks back off; only success clears | `test_a_reset_time_ends_the_hold_and_backoff_covers_missing_resets`, `test_backoff_doubles_to_a_ceiling`, `test_rejections_count_strikes_and_success_clears_them`, `test_the_latest_hold_wins_and_prepaid_credit_holds_until_success` |
+| Missing, null, stale, sparse or malformed data yields unknown and never erases a known restriction | `tests/test_usage.py`: `test_sparse_updates_merge_and_never_erase_a_known_value`, `test_merge_keeps_known_fields_only_for_the_same_status`, `test_sparse_claude_events_in_one_response_keep_the_known_utilization`, `test_huge_integers_are_rejected_without_overflow`, `test_malformed_usage_numbers_never_discard_a_valid_reply`, `test_eligibility_states`, `test_claude_observation_maps_the_cli_schema`, `test_observation_rejects_invalid_fields`, `test_fraction_rejects_non_numbers` |
+| A reset makes a bot eligible again; rechecks back off; only success clears | `test_a_reset_time_ends_the_hold_and_backoff_covers_missing_resets`, `test_a_rejection_after_an_expired_reset_backs_off`, `test_a_rejection_keeps_an_active_reset_even_when_the_old_row_is_stale`, `test_a_reset_already_in_the_past_is_ignored`, `test_backoff_doubles_to_a_ceiling`, `test_rejections_count_strikes_and_success_clears_them`, `test_the_latest_hold_wins_and_prepaid_credit_holds_until_success` |
 | Warned bots are skipped while another is eligible, with the all-in-warning tie-break | `test_choose_prefers_the_first_eligible_bot_in_order`, `test_phase1_skips_a_warned_bot_while_another_is_eligible`, `test_phase1_picks_the_lowest_utilization_when_all_are_warned` |
 | Limited, offline and budget-spent bots are skipped or named in the stop notice | `test_phase1_skips_a_limited_bot_and_hands_to_the_next_eligible`, `test_phase1_stop_names_every_blocked_participant`, `test_phase1_stop_reports_offline_and_local_limits`, `test_local_budget_exhaustion_is_read_without_spending` |
 | Provider signals feed the store | `test_claude_reply_returns_the_latest_observation_per_window`, `test_success_records_reply_usage_and_clears_limits`, `test_provider_limits_are_recorded_and_other_failures_are_not` |

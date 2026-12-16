@@ -12,7 +12,7 @@ from pathlib import Path
 import aiohttp
 
 from bridge_contracts import LIMIT_TYPES, ProviderError, reset_time
-from bridge_usage import Reply, claude_observation
+from bridge_usage import Reply, claude_observation, merge
 from bridge_settings import ROOT, local_path, local_settings, config_path, read_identity_config
 from bridge_runtime_credentials import RuntimeCredentials, legacy, native_names
 import shutil
@@ -306,7 +306,7 @@ def claude_reply(stdout, returncode):
             limit = info if isinstance(info, dict) and info.get("status") == "rejected" else None
             observation = claude_observation(info)
             if observation is not None:
-                usage[observation.window] = observation
+                usage[observation.window] = merge(usage.get(observation.window), observation)
         elif event.get("type") == "result":
             result = event
     if limit is not None and (returncode or result is None or result.get("is_error")):

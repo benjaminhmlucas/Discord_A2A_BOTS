@@ -3,7 +3,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from bridge_contracts import LIMIT_TYPES, reset_time
 
@@ -64,9 +64,21 @@ class Reply(str):
 def fraction(value: object) -> float | None:
     if not isinstance(value, int | float) or isinstance(value, bool):
         return None
-    if not math.isfinite(value) or not 0 <= value <= 1:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if not 0 <= value <= 1:
         return None
     return float(value)
+
+
+def merge(old: Observation | None, new: Observation) -> Observation:
+    if old is None or old.status != new.status:
+        return new
+    return replace(
+        new,
+        utilization=old.utilization if new.utilization is None else new.utilization,
+        resets_at=old.resets_at if new.resets_at is None else new.resets_at,
+    )
 
 
 def claude_observation(info: object) -> Observation | None:
@@ -127,8 +139,10 @@ class Usage:
                 resets_at = item.resets_at
                 if fresh and utilization is None:
                     utilization = old["utilization"]
-                if fresh and resets_at is None:
+                if same and resets_at is None:
                     resets_at = old["resets_at"]
+                if resets_at is not None and resets_at <= now:
+                    resets_at = None
                 strikes = old["strikes"] + 1 if same and item.status == "rejected" else 1
                 db.execute(
                     "INSERT OR REPLACE INTO provider_usage VALUES (?,?,?,?,?,?,?,?,?)",
@@ -190,23 +204,25 @@ def choose(
     eligibility: Callable[[int], Eligibility],
     exhausted: Callable[[int], bool],
 ) -> tuple[int | None, list[tuple[int, str, int | None]]]:
-    blocked: list[tuple[int, str, int | None]] = []
+    skipped: list[tuple[int, str, int | None]] = []
     warned: list[tuple[float, int, int]] = []
     for position, bot in enumerate(order):
         if not available(bot):
-            blocked.append((bot, "bot_offline", None))
+            skipped.append((bot, "bot_offline", None))
             continue
         if exhausted(bot):
-            blocked.append((bot, "admission_limited", None))
+            skipped.append((bot, "admission_limited", None))
             continue
         status = eligibility(bot)
         if status.state == "limited":
-            blocked.append((bot, str(status.reason), status.until))
+            skipped.append((bot, str(status.reason), status.until))
         elif status.state == "warning":
             score = math.inf if status.utilization is None else status.utilization
             warned.append((score, position, bot))
+            skipped.append((bot, "usage_warning", None))
         else:
-            return bot, blocked
+            return bot, skipped
     if warned:
-        return min(warned)[2], blocked
-    return None, blocked
+        chosen = min(warned)[2]
+        return chosen, [entry for entry in skipped if entry[0] != chosen]
+    return None, skipped

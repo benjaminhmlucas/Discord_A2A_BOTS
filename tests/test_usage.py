@@ -10,7 +10,7 @@ import test_bridge as fixtures
 from test_bridge import Bridge, Client, Message, A, C
 
 import bridge_runtime as runtime
-from bridge_contracts import ProviderError
+from bridge_contracts import ProviderError, reset_time
 from bridge_providers import claude_reply
 from bridge_state import State
 from bridge_usage import (
@@ -22,6 +22,7 @@ from bridge_usage import (
     choose,
     claude_observation,
     fraction,
+    merge,
 )
 
 NOW = 1_800_000_000.0
@@ -224,9 +225,12 @@ def test_choose_prefers_the_first_eligible_bot_in_order():
     def pick(order):
         return choose(order, online.__contains__, states.__getitem__, spent.__contains__)
 
-    assert pick([1, 2, 3, 6]) == (6, [(1, "bot_offline", None), (2, "usage_limited", 123)])
-    assert pick([3, 5, 4]) == (4, [])
-    assert pick([5, 3]) == (3, [])
+    assert pick([1, 2, 3, 6]) == (
+        6,
+        [(1, "bot_offline", None), (2, "usage_limited", 123), (3, "usage_warning", None)],
+    )
+    assert pick([3, 5, 4]) == (4, [(3, "usage_warning", None), (5, "usage_warning", None)])
+    assert pick([5, 3]) == (3, [(5, "usage_warning", None)])
     assert pick([5]) == (5, [])
     assert pick([7, 2]) == (None, [(7, "admission_limited", None), (2, "usage_limited", 123)])
     assert pick([]) == (None, [])
@@ -344,8 +348,11 @@ class RuntimeUsage(unittest.IsolatedAsyncioTestCase):
         self.three()
         self.enable()
         self.c.usage.record(A, [Observation("five_hour", "warning", 0.95)], "reply")
-        (result, opts), _ = await self.discuss()
+        (result, opts), logs = await self.discuss()
         self.assertEqual([user.id for user in opts["allowed_mentions"].users], [THIRD])
+        self.assertIn(
+            f"Request 1 next participant {runtime.NAMES.get(A, A)} skipped: usage_warning", logs
+        )
 
     async def test_phase1_picks_the_lowest_utilization_when_all_are_warned(self):
         self.three()
@@ -454,3 +461,88 @@ class RuntimeUsage(unittest.IsolatedAsyncioTestCase):
         await self.c.handle(Message(1, f"<@{C}> /discuss 1 topic", self.channel))
         self.assertTrue(self.channel.sent[-1][0].content.endswith("_(Discussion complete.)_"))
         self.assertFalse(any("skipped" in line for line in logs))
+
+
+def test_a_rejection_after_an_expired_reset_backs_off(tmp_path):
+    store = usage(tmp_path)
+    reset = int(NOW) + 60
+    limit = Observation("per_minute", "rejected", resets_at=reset, reason="rate_limited")
+    store.record(A, [limit], "failure", NOW)
+    again = Observation("per_minute", "rejected", reason="rate_limited")
+    store.record(A, [again], "failure", reset + 1)
+    assert store.eligibility(A, reset + 2) == Eligibility("limited", "rate_limited", reset + 121)
+    assert rows(store)[0][4] is None
+
+
+def test_a_rejection_keeps_an_active_reset_even_when_the_old_row_is_stale(tmp_path):
+    store = usage(tmp_path, ttl=600)
+    midnight = int(NOW) + 5 * 3600
+    daily = Observation("per_day", "rejected", resets_at=midnight, reason="usage_limited")
+    store.record(A, [daily], "failure", NOW)
+    again = Observation("per_day", "rejected", reason="usage_limited")
+    store.record(A, [again], "failure", NOW + 1200)
+    assert store.eligibility(A, NOW + 1201) == Eligibility("limited", "usage_limited", midnight)
+
+
+def test_a_reset_already_in_the_past_is_ignored(tmp_path):
+    store = usage(tmp_path)
+    past = Observation("five_hour", "rejected", resets_at=int(NOW) - 5, reason="usage_limited")
+    store.record(C, [past], "failure", NOW)
+    assert store.eligibility(C, NOW + 1) == Eligibility("limited", "usage_limited", int(NOW) + 900)
+
+
+def test_merge_keeps_known_fields_only_for_the_same_status():
+    warning = Observation("five_hour", "warning", 0.95, 1_800_000_900)
+    sparse = Observation("five_hour", "warning")
+    assert merge(None, sparse) == sparse
+    assert merge(warning, sparse) == warning
+    newer = Observation("five_hour", "warning", 0.97, 1_800_001_000)
+    assert merge(warning, newer) == newer
+    allowed = Observation("five_hour", "allowed")
+    assert merge(warning, allowed) == allowed
+
+
+def test_sparse_claude_events_in_one_response_keep_the_known_utilization():
+    stdout = stream(
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed_warning",
+                "rateLimitType": "five_hour",
+                "utilization": 0.95,
+                "resetsAt": 1_800_000_900,
+            },
+        },
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "allowed_warning", "rateLimitType": "five_hour"},
+        },
+        {"type": "result", "is_error": False, "result": "ok"},
+    )
+    assert claude_reply(stdout, 0).usage == (
+        Observation("five_hour", "warning", 0.95, 1_800_000_900),
+    )
+
+
+@pytest.mark.parametrize("value", [10**400, -(10**400)])
+def test_huge_integers_are_rejected_without_overflow(value):
+    assert fraction(value) is None
+    assert reset_time(value) is None
+
+
+def test_malformed_usage_numbers_never_discard_a_valid_reply():
+    stdout = stream(
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed_warning",
+                "rateLimitType": "seven_day",
+                "utilization": 10**400,
+                "resetsAt": 10**400,
+            },
+        },
+        {"type": "result", "is_error": False, "result": "still here"},
+    )
+    reply = claude_reply(stdout, 0)
+    assert reply == "still here"
+    assert reply.usage == (Observation("seven_day", "warning"),)
