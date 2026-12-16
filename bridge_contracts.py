@@ -28,9 +28,10 @@ def reset_time(value: object) -> int | None:
         return None
     if isinstance(value, float) and not math.isfinite(value):
         return None
+    value = int(value)
     if not 0 < value < MAX_RESET:
         return None
-    return int(value)
+    return value
 
 
 class ProviderError(RuntimeError):

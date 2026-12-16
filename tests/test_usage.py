@@ -524,6 +524,61 @@ def test_sparse_claude_events_in_one_response_keep_the_known_utilization():
     )
 
 
+def test_a_repeated_rejection_without_a_reset_keeps_the_earlier_reset():
+    stdout = stream(
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "five_hour",
+                "resetsAt": 1_800_000_900,
+            },
+        },
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour"},
+        },
+    )
+    with pytest.raises(ProviderError) as caught:
+        claude_reply(stdout, 1)
+    error = caught.value
+    assert (error.reason, error.limit_type, error.resets_at) == (
+        "usage_limited",
+        "five_hour",
+        1_800_000_900,
+    )
+
+
+def test_a_fractional_reset_below_one_second_never_discards_a_valid_reply():
+    stdout = stream(
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed_warning",
+                "rateLimitType": "five_hour",
+                "utilization": 0.9,
+                "resetsAt": 0.5,
+            },
+        },
+        {"type": "result", "is_error": False, "result": "still here"},
+    )
+    reply = claude_reply(stdout, 0)
+    assert reply == "still here"
+    assert reply.usage == (Observation("five_hour", "warning", 0.9),)
+
+
+def test_a_fractional_reset_below_one_second_on_a_rejection_is_dropped():
+    stdout = stream(
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": 0.5},
+        },
+    )
+    with pytest.raises(ProviderError) as caught:
+        claude_reply(stdout, 1)
+    assert (caught.value.limit_type, caught.value.resets_at) == ("seven_day", None)
+
+
 @pytest.mark.parametrize("value", [10**400, -(10**400)])
 def test_huge_integers_are_rejected_without_overflow(value):
     assert fraction(value) is None
