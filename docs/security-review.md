@@ -137,7 +137,9 @@ Both graphs also pin `semver` 7.8.6 for
 [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6), a ReDoS in range
 parsing published on 2026-12-15. PM2 7.1.4 pins `semver` 7.7.2 exactly, so the override
 replaces it. In the logrotate graph `deep-metrics` requires `semver` ^5.3.0, so a nested
-override gives it the fixed 5.7.3 rather than forcing it across a major version. BotBridge
+override gives it the fixed 5.7.3 rather than forcing it across a major version; the PM2
+graph carries the same nested entry, unused there, because both graphs share one override
+list. BotBridge
 itself never calls semver. PM2 parses ranges only from its own constants, matched against
 Node versions; the one outside value it reads is the daily update check's reply from PM2's
 version server, which it compares as a version with `semver.lt`, not as a range.
