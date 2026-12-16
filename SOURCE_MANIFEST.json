@@ -171,7 +171,7 @@
     "tests/test_setup.py": "0a09f7368058d7ce8a8134e5fb18fc3df31970191ebddded0a0c5b4639c3a0fc",
     "tests/test_setup_paths.py": "892707461d2652bb0b72a6e6c9c78432f362ed851511d59f5c0ec9d4b677fc3e",
     "tests/test_units.py": "2c3e49ded17581013b8eb86b24c977cb784627e4d6b3bb7fcf139e4c7c2d4e89",
-    "tests/test_usage.py": "a1937ebef65441bdac74ddca7f57089fd47385787bf2ca74ee9e04a88318a881",
+    "tests/test_usage.py": "1edba1eab96ad8a0d0b57c2c3c28433c9abfa45ce5517ef642b92ad1644c4e42",
     "tests/test_windows_shell_policy.py": "42d227eeda7aaf83c213eb8d307168ff116471e2620fb0943f773cadd11fd047",
     "tests/verify_wrappers.ps1": "3e9344d23cdc1beb4c5a18584afd9d04dc82d9d46769d69db7ebad1a45b05400",
     "ui/control.css": "acf294a10bcfc3cf7c940330aef7b3d043b47ce03d8cbe482dc3fcb7884be1aa",

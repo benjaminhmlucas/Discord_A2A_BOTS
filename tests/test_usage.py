@@ -571,7 +571,11 @@ def test_a_fractional_reset_below_one_second_on_a_rejection_is_dropped():
     stdout = stream(
         {
             "type": "rate_limit_event",
-            "rate_limit_info": {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": 0.5},
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "seven_day",
+                "resetsAt": 0.5,
+            },
         },
     )
     with pytest.raises(ProviderError) as caught:
