@@ -26,9 +26,12 @@ MAX_RESET = 2**37
 def reset_time(value: object) -> int | None:
     if not isinstance(value, int | float) or isinstance(value, bool):
         return None
-    if not math.isfinite(value) or not 0 < value < MAX_RESET:
+    if isinstance(value, float) and not math.isfinite(value):
         return None
-    return int(value)
+    value = int(value)
+    if not 0 < value < MAX_RESET:
+        return None
+    return value
 
 
 class ProviderError(RuntimeError):

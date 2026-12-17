@@ -30,7 +30,6 @@
     "bridge_oauth_grants.py": "fdb0c0b11e3adfabe26338e45bb7267235c2ae6b162b4c475c82eff895b4da7c",
     "bridge_privacy.py": "433e26cfedf66c1a5c2cfde6b4eadf26fc41fff0ca1f7a2ff626a56faf138eb7",
     "bridge_runtime_credentials.py": "30d3e115fe22f9327f0ffddcd9adde1dd5d2e4065ca5bc3aad401e4bc9f7cab0",
-    "bridge_state.py": "ec40c752a2c620019e97d3811bd5ec02a622a670e113d5cb18bfd5cc3206046b",
     "bridge_windows.py": "96aa37bb9ef58fc1ab77d0f140633f415092cf6cff47e30511267a033b00decf",
     "claudebot.py": "7facb83912177e8715f1e3eae362b74fa44661e4adaf666fe0c68fb324295831",
     "codexbot.py": "002ed5278622b10f52dc3d70867bf0d65d3bc94c04831f6a488d66567c63d96a",

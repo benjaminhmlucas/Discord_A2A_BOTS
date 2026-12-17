@@ -19,7 +19,7 @@ Run `initialize.py` with your own IDs. It refuses to overwrite existing local se
 
 `allowed_user_ids` accepts trusted numeric Discord users. An empty list is invalid. `owner_id` identifies the single local-work owner, while `allow_work` defaults to false. The owner must also be allowlisted for requests.
 
-`collaboration` holds the bot collaboration flags and defaults to `{"phase1": false}`. Turning `phase1` on makes failure notices name the bot and its [failure reason](failure-reasons.md); reasons are recorded in health files and logs either way.
+`collaboration` holds the bot collaboration settings and defaults to `{"phase1": false}`. Turning `phase1` on makes failure notices name the bot and its [failure reason](failure-reasons.md), and makes discussions hand turns only to bots that are connected and within their provider and local limits ([usage and eligibility](usage-eligibility.md)); reasons and usage are recorded in health files and logs either way. The optional `usage_ttl_seconds` (integer, 60 to 86400, default 600) sets how long usage observations stay fresh.
 
 `BOTBRIDGE_CONFIG_FILE` is a configuration-path override used by offline tests. Do not set it in production unless deliberately selecting another local configuration. It does not override the separate local settings file.
 
