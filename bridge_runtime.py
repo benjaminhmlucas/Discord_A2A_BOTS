@@ -550,7 +550,7 @@ class Bridge:
                 )
                 for bot, reason, _ in blocked:
                     self.log(
-                        f"Request {message.id} next participant {NAMES.get(bot, bot)} skipped: {reason}"
+                        f"Request {message.id} next participant {NAMES.get(bot, 'A participant')} skipped: {reason}"
                     )
                 marker = self.state.advance(session[0], self.bot_id, next_bot)
                 if marker:
