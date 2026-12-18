@@ -178,7 +178,7 @@ async def browser(url):
             await response.read()
 
 
-def oauth_config(origin, name="docs"):
+def signin_config(origin, name="docs"):
     config = config_for(origin)
     data = config["capabilities"]
     data["search"] = None
@@ -228,7 +228,7 @@ def test_signin_refresh_rotation_rejection_and_logout_through_manager(tmp_path):
     async def scenario():
         async with OAuthService() as service:
             memory = MemoryCredentials()
-            caps = capabilities(oauth_config(service.origin), tmp_path, memory)
+            caps = capabilities(signin_config(service.origin), tmp_path, memory)
             auth, profile = caps.authentication, caps.registry.profile("docs")
             try:
                 assert await auth.status("docs", profile) == {
@@ -289,7 +289,7 @@ def test_rejected_refresh_requires_sign_in_and_unrevocable_logout_is_local(tmp_p
     async def scenario():
         async with OAuthService() as service:
             memory = MemoryCredentials()
-            caps = capabilities(oauth_config(service.origin), tmp_path, memory)
+            caps = capabilities(signin_config(service.origin), tmp_path, memory)
             auth, profile = caps.authentication, caps.registry.profile("docs")
             try:
                 service.expires_in = 30
@@ -316,7 +316,7 @@ def test_concurrent_processes_refresh_once_and_never_cross_profiles(tmp_path):
     async def scenario():
         async with OAuthService() as service:
             memory = MemoryCredentials()
-            config = oauth_config(service.origin)
+            config = signin_config(service.origin)
             other = copy.deepcopy(config["capabilities"]["connections"]["servers"]["docs"])
             config["capabilities"]["connections"]["servers"]["other"] = other
             first = capabilities(config, tmp_path, memory)
@@ -351,7 +351,7 @@ def test_cancelled_refresh_still_commits_and_logout_cannot_be_resurrected(tmp_pa
     async def scenario():
         async with OAuthService() as service:
             memory = MemoryCredentials()
-            caps = capabilities(oauth_config(service.origin), tmp_path, memory)
+            caps = capabilities(signin_config(service.origin), tmp_path, memory)
             auth, profile = caps.authentication, caps.registry.profile("docs")
             binding = auth.binding("docs", profile)
             reference = profile["authentication"]["credential"]
@@ -390,7 +390,7 @@ def test_cancelled_refresh_still_commits_and_logout_cannot_be_resurrected(tmp_pa
 
 def test_abandoned_lease_expires_and_busy_lease_is_bounded(tmp_path):
     async def scenario():
-        caps = capabilities(oauth_config("https://fixture.example"), tmp_path, MemoryCredentials())
+        caps = capabilities(signin_config("https://fixture.example"), tmp_path, MemoryCredentials())
         grants = caps.authentication.oauth.grants
         grants.lease_seconds = 0.2
         assert await asyncio.to_thread(grants.acquire, "b" * 64, "crashed-owner")
@@ -412,7 +412,7 @@ def test_abandoned_lease_expires_and_busy_lease_is_bounded(tmp_path):
 def test_cli_credential_crud_signin_status_and_logout_never_print_secrets(tmp_path, capsys):
     async def scenario():
         async with OAuthService() as service:
-            config = oauth_config(service.origin)
+            config = signin_config(service.origin)
             servers = config["capabilities"]["connections"]["servers"]
             servers["bearer"] = {
                 "transport": "http",
@@ -487,7 +487,7 @@ def test_cli_credential_crud_signin_status_and_logout_never_print_secrets(tmp_pa
 
 
 def test_cli_reports_static_authentication_guidance(tmp_path, capsys):
-    config = oauth_config("https://fixture.example")
+    config = signin_config("https://fixture.example")
     source = tmp_path / "config.json"
     source.write_text(json.dumps(config))
     assert cli.main(["--config", str(source), "logout", "missing"]) == 1
@@ -512,7 +512,7 @@ def test_grant_edge_paths_store_failures_and_races(tmp_path):
     async def scenario():
         async with OAuthService() as service:
             memory = MemoryCredentials()
-            caps = capabilities(oauth_config(service.origin), tmp_path, memory)
+            caps = capabilities(signin_config(service.origin), tmp_path, memory)
             auth, profile = caps.authentication, caps.registry.profile("docs")
             oauth, grants = auth.oauth, auth.oauth.grants
             binding = auth.binding("docs", profile)
@@ -584,7 +584,7 @@ def test_bearer_rejection_and_stdio_native_credentials_use_the_same_api(tmp_path
     async def scenario():
         async with OAuthService() as service:
             memory = MemoryCredentials()
-            config = oauth_config(service.origin)
+            config = signin_config(service.origin)
             servers = config["capabilities"]["connections"]["servers"]
             servers["bearer"] = {
                 "transport": "http",
@@ -658,7 +658,7 @@ def test_custom_headers_and_reflected_oauth_tokens_through_the_discord_consumer(
     async def scenario():
         async with OAuthService() as service:
             memory = MemoryCredentials()
-            config = oauth_config(service.origin)
+            config = signin_config(service.origin)
             config["capabilities"]["connections"]["servers"]["keyed"] = {
                 "transport": "http",
                 "endpoint": service.origin + "/mcp",
@@ -707,7 +707,7 @@ def test_custom_headers_and_reflected_oauth_tokens_through_the_discord_consumer(
 def test_slow_refresh_cannot_outlive_its_lease(tmp_path):
     async def scenario():
         async with OAuthService() as service:
-            caps = capabilities(oauth_config(service.origin), tmp_path, MemoryCredentials())
+            caps = capabilities(signin_config(service.origin), tmp_path, MemoryCredentials())
             auth, profile = caps.authentication, caps.registry.profile("docs")
             binding = auth.binding("docs", profile)
             try:

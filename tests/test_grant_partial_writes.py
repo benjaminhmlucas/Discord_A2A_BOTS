@@ -12,7 +12,7 @@ import pytest
 from bridge_auth_policy import AuthenticationError
 from bridge_capabilities import Capabilities
 from bridge_credentials import CredentialError
-from test_oauth_grants import MemoryCredentials, OAuthService, TOKEN_PREFIX, browser, oauth_config
+from test_oauth_grants import MemoryCredentials, OAuthService, TOKEN_PREFIX, browser, signin_config
 
 
 class PartialWrites(MemoryCredentials):
@@ -76,7 +76,7 @@ def test_metadata_failure_rolls_back_rejection_and_preserves_the_valid_grant(tmp
 
 
 def isolated_caps(origin, root, backend):
-    caps = Capabilities(oauth_config(origin), lambda _: None, root)
+    caps = Capabilities(signin_config(origin), lambda _: None, root)
     # Unconditional on Windows too: never instantiate an OS credential adapter.
     caps.authentication.store._native = backend
     return caps
