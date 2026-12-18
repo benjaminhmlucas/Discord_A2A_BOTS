@@ -1,8 +1,3 @@
-"""Partial native writes through real OAuth, grant metadata, and dispatch policy.
-
-Only the OS credential boundary is synthetic; no native credential API is used.
-"""
-
 import asyncio
 from contextlib import closing
 import sqlite3
@@ -77,7 +72,6 @@ def test_metadata_failure_rolls_back_rejection_and_preserves_the_valid_grant(tmp
 
 def isolated_caps(origin, root, backend):
     caps = Capabilities(signin_config(origin), lambda _: None, root)
-    # Unconditional on Windows too: never instantiate an OS credential adapter.
     caps.authentication.store._native = backend
     return caps
 
@@ -102,7 +96,6 @@ def test_first_signin_partial_write_is_disabled_and_cleanup_remains_reachable(
                 await auth.signin("docs", profile, browser, set())
             assert TOKEN_PREFIX not in str(error.value)
             assert backend.writes == ["refresh", "access"]
-            # Failure deleting refresh must not prevent attempting access cleanup.
             assert backend.deletes == ["refresh", "access"]
             expected_parts = set(failed_deletes) & (
                 {"refresh", "access"} if after_write else {"refresh"}
@@ -110,7 +103,6 @@ def test_first_signin_partial_write_is_disabled_and_cleanup_remains_reachable(
             assert {key.rsplit("/", 1)[-1] for key in backend.values} == expected_parts
             assert service.exchanges == ["authorization_code"]
             assert service.calls == []
-            # A newly constructed consumer must observe durable inactive metadata.
             restarted = isolated_caps(service.origin, tmp_path, backend)
             auth = restarted.authentication
             row, access = auth.oauth.grants.load(reference, binding)
@@ -121,8 +113,6 @@ def test_first_signin_partial_write_is_disabled_and_cleanup_remains_reachable(
             with pytest.raises(AuthenticationError, match="sign-in required"):
                 await restarted.connections.discover("docs")
             assert service.calls == [] and service.exchanges == ["authorization_code"]
-            # Recover the OS boundary and retry logout. Tombstone keeps partial
-            # first-signin entries reachable for deletion and remote revocation.
             remaining = set(backend.values.values())
             backend.failed_deletes.clear()
             result = await auth.logout("docs", profile, set())
@@ -131,7 +121,6 @@ def test_first_signin_partial_write_is_disabled_and_cleanup_remains_reachable(
                 "revocation": "revoked" if remaining else "not_signed_in",
             }
             assert backend.values == {}
-            # Existing revoke contract prefers refresh, falling back to access.
             expected_revoke = (
                 TOKEN_PREFIX + "refresh-1"
                 if "refresh" in expected_parts

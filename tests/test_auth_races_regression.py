@@ -1,9 +1,3 @@
-"""Adversarial auth regressions using real grants, transports and Discord consumer.
-
-Only the native OS credential boundary is substituted, with explicit read/delete
-faults. All credentials, HTTP servers, browser callbacks and providers are synthetic.
-"""
-
 import asyncio
 import json
 

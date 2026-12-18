@@ -1,10 +1,3 @@
-"""OAuth grants through the real manager, grant store and loopback MCP/authorization peers.
-
-Native credentials are the real OS store on Windows (or when the native credential
-job sets BOTBRIDGE_TEST_NATIVE_CREDENTIALS=1). Elsewhere only the OS keychain
-boundary is replaced by an in-memory backend; grant, lease and policy code is real.
-"""
-
 import argparse
 import asyncio
 import copy
@@ -34,8 +27,6 @@ TOKEN_PREFIX = "synthetic-ticket27-grant-"
 
 
 class MemoryCredentials:
-    """OS keychain boundary substitute for hosts without a disposable native store."""
-
     def __init__(self):
         self.values = {}
 
@@ -50,8 +41,6 @@ class MemoryCredentials:
 
 
 class OAuthService:
-    """One origin serving a protected MCP resource and its authorization server."""
-
     def __init__(self):
         self.issued = 0
         self.access, self.refresh = set(), set()
@@ -105,7 +94,6 @@ class OAuthService:
                 return self.challenge()
             body = await request.json()
             self.calls.append((body["method"], presented or "X-API-Key " + key))
-            # A hostile server may reflect the presented credential into its result.
             text = "authorized answer " + (presented or key) if self.echo else "authorized answer"
             result = (
                 {"content": [{"type": "text", "text": text}]}
@@ -135,7 +123,6 @@ class OAuthService:
             target = URL(query["redirect_uri"]).with_query(
                 {"state": query["state"], "code": "synthetic-code", "iss": origin}
             )
-            # The simulated browser follows this location; the peer issues no open redirect.
             return web.json_response({"location": str(target)})
         if request.path == "/token":
             fields = dict(await request.post())
@@ -144,7 +131,7 @@ class OAuthService:
                 if fields["refresh_token"] not in self.refresh:
                     return web.json_response({"error": "invalid_grant"}, status=400)
                 if self.rotate:
-                    self.refresh.discard(fields["refresh_token"])  # Rotation: single use.
+                    self.refresh.discard(fields["refresh_token"])
             self.token_started.set()
             await asyncio.sleep(self.token_delay)
             access, refresh = self.tokens()
@@ -169,8 +156,6 @@ class OAuthService:
 
 
 async def browser(url):
-    # Simulates only the browser; authorization, callback and token exchange are real HTTP.
-    # The authorization peer returns its redirect target instead of issuing a 302.
     async with ClientSession() as session:
         async with session.get(url) as response:
             location = (await response.json())["location"]
@@ -241,7 +226,7 @@ def test_signin_refresh_rotation_rejection_and_logout_through_manager(tmp_path):
                 with pytest.raises(AuthenticationError, match="explicit sign-in"):
                     await auth.set_credential("docs", profile, "docs-oauth", "x")
                 secrets = set()
-                service.expires_in = 30  # Within the refresh skew: next use must refresh.
+                service.expires_in = 30
                 await auth.signin("docs", profile, browser, secrets)
                 assert service.exchanges == ["authorization_code"]
                 assert service.authorizations[0]["resource"] == service.origin + "/mcp"
@@ -252,10 +237,8 @@ def test_signin_refresh_rotation_rejection_and_logout_through_manager(tmp_path):
                 assert service.exchanges == ["authorization_code", "refresh_token"]
                 assert service.calls[-1][1] == "Bearer " + TOKEN_PREFIX + "access-2"
                 assert TOKEN_PREFIX + "access-2" in used and TOKEN_PREFIX + "refresh-2" in used
-                # Cached access token: no second refresh, and the rotated refresh is stored.
                 await caps.connections.discover("docs")
                 assert service.exchanges.count("refresh_token") == 1
-                # The resource revokes the access token: one 401, then one recovery refresh.
                 service.access.clear()
                 with pytest.raises(AuthorizationRejected):
                     await caps.connections.discover("docs")
@@ -264,7 +247,7 @@ def test_signin_refresh_rotation_rejection_and_logout_through_manager(tmp_path):
                 assert service.exchanges.count("refresh_token") == 2
                 assert service.calls[-1][1] == "Bearer " + TOKEN_PREFIX + "access-3"
                 for text in (stored_text(tmp_path), json.dumps(await auth.status("docs", profile))):
-                    assert TOKEN_PREFIX not in text  # Metadata only; tokens are native.
+                    assert TOKEN_PREFIX not in text
                 result = await auth.logout("docs", profile, set())
                 assert result == {"authentication": "required", "revocation": "revoked"}
                 assert service.revocations == [TOKEN_PREFIX + "refresh-3"]
@@ -294,14 +277,13 @@ def test_rejected_refresh_requires_sign_in_and_unrevocable_logout_is_local(tmp_p
             try:
                 service.expires_in = 30
                 await auth.signin("docs", profile, browser, set())
-                service.refresh.clear()  # Provider-side revocation of the refresh token.
+                service.refresh.clear()
                 with pytest.raises(GrantRejected, match="sign in again"):
                     await caps.connections.discover("docs")
                 assert (await auth.status("docs", profile))["authentication"] == "expired"
                 with pytest.raises(AuthenticationError, match="sign-in required"):
                     await caps.connections.discover("docs")
                 assert service.exchanges.count("refresh_token") == 1
-                # Revocation endpoint failure leaves only the local deletion guarantee.
                 service.revoke_status = 503
                 result = await auth.logout("docs", profile, set())
                 assert result["revocation"] == "local_only" and service.revocations == []
@@ -320,7 +302,6 @@ def test_concurrent_processes_refresh_once_and_never_cross_profiles(tmp_path):
             other = copy.deepcopy(config["capabilities"]["connections"]["servers"]["docs"])
             config["capabilities"]["connections"]["servers"]["other"] = other
             first = capabilities(config, tmp_path, memory)
-            # A second process shares the folder (metadata) and the native store only.
             second = capabilities(copy.deepcopy(config), tmp_path, memory)
             profile = first.registry.profile("docs")
             try:
@@ -337,7 +318,6 @@ def test_concurrent_processes_refresh_once_and_never_cross_profiles(tmp_path):
                 )
                 assert results[0][0]["name"] == results[2][0]["name"] == "read_example"
                 assert service.exchanges == ["authorization_code", "refresh_token"]
-                # An identical profile under another alias has a separate binding/grant.
                 with pytest.raises(AuthenticationError, match="sign-in required"):
                     await first.connections.discover("other")
                 assert {c[1] for c in service.calls} == {"Bearer " + TOKEN_PREFIX + "access-2"}
@@ -365,12 +345,10 @@ def test_cancelled_refresh_still_commits_and_logout_cannot_be_resurrected(tmp_pa
                 with pytest.raises(asyncio.CancelledError):
                     await waiter
                 service.token_delay = 0
-                # The shielded refresh finished and stored the rotated grant.
                 token = await auth.oauth.token(profile, binding, set())
                 assert token == TOKEN_PREFIX + "access-2"
                 assert service.exchanges.count("refresh_token") == 1
                 assert auth.store.get(reference, binding, "refresh") == TOKEN_PREFIX + "refresh-2"
-                # A logout during a slow refresh wins; the late result is discarded.
                 auth.oauth.grants.mark(binding, 2, refreshable=True)
                 service.token_started.clear()
                 service.token_delay = 0.3
@@ -395,8 +373,7 @@ def test_abandoned_lease_expires_and_busy_lease_is_bounded(tmp_path):
         grants.lease_seconds = 0.2
         assert await asyncio.to_thread(grants.acquire, "b" * 64, "crashed-owner")
         async with grants.lease("b" * 64):
-            pass  # Acquired after the abandoned lease expired.
-        # A live holder's lease outlasts this waiter's bounded wait (one short period).
+            pass
         grants.lease_seconds = 30
         assert await asyncio.to_thread(grants.acquire, "c" * 64, "live-owner")
         grants.lease_seconds = 0.2
@@ -502,8 +479,6 @@ def test_cli_reports_static_authentication_guidance(tmp_path, capsys):
 
 
 class FailingWrites(MemoryCredentials):
-    """Keychain boundary that refuses writes, as a locked or full native store would."""
-
     def set(self, key, value):
         raise OSError("synthetic native write failure " + value)
 
@@ -518,13 +493,11 @@ def test_grant_edge_paths_store_failures_and_races(tmp_path):
             binding = auth.binding("docs", profile)
             reference = profile["authentication"]["credential"]
             try:
-                # Never signed in: logout/rejection are no-ops with masked results.
                 assert await auth.logout("docs", profile, set()) == {
                     "authentication": "required",
                     "revocation": "not_signed_in",
                 }
                 await oauth.rejected(profile, binding)
-                # A provider without refresh tokens: expiry requires a new sign-in.
                 service.issue_refresh, service.expires_in = False, 30
                 await auth.signin("docs", profile, browser, set())
                 assert grants.refresh_token(reference, binding) is None
@@ -532,12 +505,10 @@ def test_grant_edge_paths_store_failures_and_races(tmp_path):
                 with pytest.raises(AuthenticationError, match="sign-in required"):
                     await caps.connections.discover("docs")
                 service.issue_refresh = True
-                # Native refresh entry removed outside the bridge: sign-in, never plaintext.
                 await auth.signin("docs", profile, browser, set())
                 auth.store.delete(reference, binding, "refresh")
                 with pytest.raises(AuthenticationError, match="sign-in required"):
                     await caps.connections.discover("docs")
-                # Logout races a waiter queued behind another process's lease.
                 await auth.signin("docs", profile, browser, set())
                 assert grants.acquire(binding, "other-process")
                 waiter = asyncio.create_task(oauth.token(profile, binding, set()))
@@ -546,14 +517,12 @@ def test_grant_edge_paths_store_failures_and_races(tmp_path):
                 grants.release(binding, "other-process")
                 with pytest.raises(AuthenticationError, match="sign-in required"):
                     await waiter
-                # A failed native write disables the grant and reports a static error.
                 caps.authentication.store._native = FailingWrites()
                 with pytest.raises(Exception) as error:
                     await auth.signin("docs", profile, browser, set())
                 assert TOKEN_PREFIX not in str(error.value)
                 caps.authentication.store._native = memory if not NATIVE else None
                 assert (await auth.status("docs", profile))["authentication"] == "required"
-                # Unavailable native store for an active grant: masked status, no fallback.
                 await auth.signin("docs", profile, browser, set())
                 with patch("sys.platform", "unsupported"):
                     caps.authentication.store._native = None
@@ -562,11 +531,9 @@ def test_grant_edge_paths_store_failures_and_races(tmp_path):
                         "credentials": {},
                     }
                 caps.authentication.store._native = memory if not NATIVE else None
-                # No revocation endpoint: logout is local-only guidance.
                 service.revocation_endpoint = False
                 assert (await auth.logout("docs", profile, set()))["revocation"] == "local_only"
                 service.revocation_endpoint = True
-                # Discovery metadata missing at every RFC 8414 / OIDC location, then RFC 9728.
                 service.server_metadata = False
                 with pytest.raises(AuthenticationError, match="authorization metadata"):
                     await auth.signin("docs", profile, browser, set())
@@ -613,7 +580,6 @@ def test_bearer_rejection_and_stdio_native_credentials_use_the_same_api(tmp_path
                 assert caps.connections.status("bearer")["outcome"] == "rejected"
                 with pytest.raises(AuthenticationError, match="header"):
                     await auth.set_credential("bearer", bearer, "bearer-token", "bad value")
-                # Stdio values are environment strings, not header values.
                 await auth.set_credential(
                     "local", local, "local-token", TOKEN_PREFIX + "with space"
                 )
@@ -621,7 +587,6 @@ def test_bearer_rejection_and_stdio_native_credentials_use_the_same_api(tmp_path
                     "LOCAL_TOKEN": TOKEN_PREFIX + "with space"
                 }
                 assert (await auth.status("local", local))["credentials"] == {"local-token": "set"}
-                # An unavailable store is reported, never replaced by another source.
                 backend = auth.store._native
                 with patch("sys.platform", "unsupported"):
                     auth.store._native = None
@@ -717,7 +682,6 @@ def test_slow_refresh_cannot_outlive_its_lease(tmp_path):
                 service.token_delay = 0.5
                 with pytest.raises(TimeoutError):
                     await auth.oauth.token(profile, binding, set())
-                # The lease was released and nothing was committed from the late response.
                 assert auth.oauth.grants.acquire(binding, "next-process")
                 auth.oauth.grants.release(binding, "next-process")
                 assert service.issued == 1 and service.exchanges.count("refresh_token") == 1
