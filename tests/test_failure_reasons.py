@@ -422,19 +422,25 @@ def test_collaboration_flag_defaults_off_and_rejects_other_shapes():
     assert validate_runtime_config(config)["collaboration"] == {
         "phase1": False,
         "usage_ttl_seconds": 600,
+        "delivery_window_seconds": 120,
     }
     for value in ({"phase1": 1}, {"phase1": True, "phase2": True}, [], {"enabled": True}):
         with pytest.raises(ValueError, match="collaboration must contain the Boolean phase1"):
             validate_runtime_config({**config, "collaboration": value})
     assert validate_runtime_config({**config, "collaboration": {"phase1": True}})[
         "collaboration"
-    ] == {"phase1": True, "usage_ttl_seconds": 600}
+    ] == {"phase1": True, "usage_ttl_seconds": 600, "delivery_window_seconds": 120}
+    for window in (29, 301, True, 120.0, "120"):
+        with pytest.raises(ValueError, match="delivery_window_seconds must be an integer"):
+            validate_runtime_config(
+                {**config, "collaboration": {"phase1": True, "delivery_window_seconds": window}}
+            )
     for ttl in (59, 86401, True, 600.0, "600"):
         with pytest.raises(ValueError, match="usage_ttl_seconds must be an integer"):
             validate_runtime_config(
                 {**config, "collaboration": {"phase1": True, "usage_ttl_seconds": ttl}}
             )
-    original = {"phase1": False, "usage_ttl_seconds": 60}
+    original = {"phase1": False, "usage_ttl_seconds": 60, "delivery_window_seconds": 30}
     assert validate_runtime_config({**config, "collaboration": original})["collaboration"] == (
         original
     )
@@ -545,11 +551,11 @@ class RuntimeOutcomes(unittest.IsolatedAsyncioTestCase):
         original = self.c.send
         sends = []
 
-        async def flaky_send(destination, text, reference=None, next_bot=None):
+        async def flaky_send(destination, text, reference=None, next_bot=None, **kwargs):
             sends.append(text)
             if len(sends) == 2:
                 raise ConnectionError("synthetic")
-            return await original(destination, text, reference, next_bot)
+            return await original(destination, text, reference, next_bot, **kwargs)
 
         self.c.send = flaky_send
         await self.c.handle(Message(3, f"<@{C}> hello", self.channel))
@@ -627,8 +633,8 @@ class RuntimeOutcomes(unittest.IsolatedAsyncioTestCase):
                 self.enable()
             posted = asyncio.Event()
 
-            async def stalled_send(destination, text, reference=None, next_bot=None):
-                result = await original(destination, text, reference, next_bot)
+            async def stalled_send(destination, text, reference=None, next_bot=None, **kwargs):
+                result = await original(destination, text, reference, next_bot, **kwargs)
                 if text.startswith("A reply"):
                     posted.set()
                     await asyncio.Event().wait()

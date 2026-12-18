@@ -25,7 +25,7 @@
   "allow_work": false,
   "capabilities": {"enabled": false},
   "memory": {"enabled": false},
-  "collaboration": {"phase1": false, "usage_ttl_seconds": 600},
+  "collaboration": {"phase1": false, "usage_ttl_seconds": 600, "delivery_window_seconds": 120},
   "user_requests_per_minute": 6,
   "bot_requests_per_minute": 30,
   "bot_requests_per_day": 200

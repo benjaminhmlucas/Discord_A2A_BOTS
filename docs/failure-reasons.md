@@ -23,7 +23,7 @@ A reason comes only from structured provider signals or bridge observations, nev
 | `admission_limited` | The local queue was full, the local request budget was exhausted, or a reservation expired. This is not provider exhaustion. |
 | `denied` | Authorization or capability validation refused the request. |
 | `privacy_refused` | The privacy filter could not process the context or the reply. |
-| `delivery_unknown` | A failure or the total request deadline after the provider answered, while posting the result. Part of the reply may already be in the channel, so this is never treated as a retryable provider failure. |
+| `delivery_unknown` | A failure or the total request deadline after the provider answered, while posting the result. Part of the reply may already be in the channel, so this is never treated as a retryable provider failure. Sends are first retried with the same nonce, and a discussion whose final post is unconfirmed waits for a channel history check ([safe delivery](safe-delivery.md)). |
 | `bridge_error` | Any other failure while preparing the request. |
 | `cancelled` | The request task was cancelled. |
 
