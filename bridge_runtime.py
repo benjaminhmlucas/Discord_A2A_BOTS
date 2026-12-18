@@ -1,10 +1,13 @@
 import asyncio
+import hashlib
 import json
 import re
 import time
 from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path
 
+import aiohttp
 import discord
 
 from botbridge_common import (
@@ -61,8 +64,25 @@ STAGE_OUTCOMES = {
 }
 
 
+SEND_ATTEMPTS = 3
+DELIVERY_WINDOW = 120
+RETRYABLE_SEND = (asyncio.TimeoutError, aiohttp.ClientError, discord.DiscordServerError)
+
+
 class ReservationExpired(TimeoutError):
     pass
+
+
+class DeliveryUnknown(TimeoutError):
+    pass
+
+
+def nonce_for(bot, key):
+    return hashlib.sha256(f"{bot}:{key}".encode()).hexdigest()[:25]
+
+
+def digest(text):
+    return hashlib.sha256((text or "").strip().encode()).hexdigest()
 
 
 def classify(exc, stage):
@@ -88,6 +108,8 @@ def failure_notice(name, reason, resets_at):
         return "Bridge: request timed out; please try again."
     if reason == "admission_limited":
         return "Bridge: request limit reached; wait before trying again."
+    if reason == "delivery_unknown":
+        return f"Bridge: {name} could not confirm its reply was posted; check the channel before trying again."
     return (
         f"Bridge: {name} could not complete the request ({reason}); "
         "details are recorded locally. Please try again."
@@ -180,6 +202,9 @@ class Bridge:
         }
         self.background = None
 
+    def delivery_window(self):
+        return self.config.get("collaboration", {}).get("delivery_window_seconds", DELIVERY_WINDOW)
+
     def phase1(self):
         return self.config.get("collaboration", {}).get("phase1", False) is True
 
@@ -221,6 +246,7 @@ class Bridge:
             try:
                 self.write_health()
                 if self.client.is_ready():
+                    await self.resolve_deliveries()
                     for expired in self.state.expired():
                         channel = self.client.get_channel(expired["channel"])
                         if channel:
@@ -257,7 +283,7 @@ class Bridge:
             return None, [(order[0], "bot_offline", None)]
         return choose(order, self.available, self.usage.eligibility, self.state.exhausted)
 
-    async def send(self, destination, text, reference=None, next_bot=None):
+    async def send(self, destination, text, reference=None, next_bot=None, *, key, intent=None):
         kwargs = {
             "allowed_mentions": discord.AllowedMentions(
                 everyone=False,
@@ -268,7 +294,68 @@ class Bridge:
         }
         if reference is not None:
             kwargs["reference"] = reference.to_reference(fail_if_not_exists=False)
-        return await asyncio.wait_for(destination.send(text, **kwargs), self.config["send_seconds"])
+        nonce = nonce_for(self.bot_id, key)
+        if intent is not None:
+            self.state.intend(
+                nonce, self.bot_id, destination.id, intent[0], digest(text), intent[1]
+            )
+        window = self.delivery_window()
+        started, attempt = time.monotonic(), 0
+        while True:
+            try:
+                sent = await asyncio.wait_for(
+                    destination.send(text, nonce=nonce, **kwargs), self.config["send_seconds"]
+                )
+                break
+            except RETRYABLE_SEND as exc:
+                attempt += 1
+                pause = 2 ** (attempt - 1)
+                elapsed = time.monotonic() - started + pause + self.config["send_seconds"]
+                if attempt >= SEND_ATTEMPTS or elapsed > window:
+                    raise DeliveryUnknown(type(exc).__name__) from exc
+                self.log(f"Send retry {attempt} with the same nonce after {type(exc).__name__}")
+                await asyncio.sleep(pause)
+        if intent is not None:
+            self.state.delivered(nonce, sent.id)
+        return sent
+
+    async def find_post(self, row):
+        channel = self.client.get_channel(row["channel"]) or await self.client.fetch_channel(
+            row["channel"]
+        )
+        after = datetime.fromtimestamp(row["at"] - 60, timezone.utc)
+        async for posted in channel.history(limit=100, after=after):
+            if posted.author.id == self.bot_id and digest(posted.content) == row["digest"]:
+                return posted.id
+        return None
+
+    async def resolve_deliveries(self):
+        window = self.delivery_window()
+        for row in self.state.unresolved(self.bot_id, window):
+            try:
+                found = await asyncio.wait_for(self.find_post(row), self.config["send_seconds"])
+            except Exception as exc:
+                delay = min(300, 15 * 2 ** row["checks"])
+                self.state.postpone(row["nonce"], delay)
+                self.log(
+                    f"Delivery check failed: {type(exc).__name__}; retrying in {delay} seconds"
+                )
+                continue
+            if found is not None:
+                self.state.delivered(row["nonce"], found)
+                self.log(f"Delivery confirmed from channel history as message {found}")
+                continue
+            stopped = self.state.undelivered(row["nonce"])
+            self.log("Delivery not found in channel history; marked undelivered")
+            if stopped:
+                channel = self.client.get_channel(row["channel"])
+                if channel:
+                    await self.send(
+                        channel,
+                        "Discussion stopped: a reply could not be delivered. "
+                        "Please start a new /discuss request.",
+                        key=f"{row['chain']}:undelivered",
+                    )
 
     async def capture(self, message, text):
         history = []
@@ -318,6 +405,7 @@ class Bridge:
                 if outcome == "delivery_unknown" and self.phase1()
                 else "Bridge: total request deadline reached; please try again.",
                 message,
+                key=f"{message.id}:deadline",
             )
         except asyncio.CancelledError:
             task.cancel()
@@ -363,7 +451,7 @@ class Bridge:
                 return
         if self.state.seen(self.bot_id, message.id):
             if session:
-                self.state.fail(session[0])
+                self.state.fail(session[0], self.bot_id)
             return
         try:
             work = authorize_work(text, message, self.bot_id, CODEX_APP_ID, self.config)
@@ -376,9 +464,9 @@ class Bridge:
             kind = "memory" if private_memory else "MCP tool list" if tool_list else "work"
         except WorkDenied as denied:
             if session:
-                self.state.fail(session[0])
+                self.state.fail(session[0], self.bot_id)
             self.reject(message, "denied")
-            await self.send(message.channel, str(denied), message)
+            await self.send(message.channel, str(denied), message, key=f"{message.id}:denied")
             return
         except CapabilityError:
             self.reject(message, "denied")
@@ -386,6 +474,7 @@ class Bridge:
                 message.channel,
                 "Bridge: capability request denied; check configuration and command arguments.",
                 message,
+                key=f"{message.id}:denied",
             )
             return
         if start:
@@ -393,16 +482,22 @@ class Bridge:
             text = start.group(2).strip()
             if not text:
                 await self.send(
-                    message.channel, "Bridge: use /discuss N followed by a topic.", message
+                    message.channel,
+                    "Bridge: use /discuss N followed by a topic.",
+                    message,
+                    key=f"{message.id}:usage",
                 )
                 return
             session = self.state.start(message, self.bot_id, turns)
         if self.pending >= self.config["queue_capacity"]:
             if session:
-                self.state.fail(session[0])
+                self.state.fail(session[0], self.bot_id)
             self.reject(message, "admission_limited")
             await self.send(
-                message.channel, "Bridge: queue full; please try again shortly.", message
+                message.channel,
+                "Bridge: queue full; please try again shortly.",
+                message,
+                key=f"{message.id}:queue-full",
             )
             return
         self.pending += 1
@@ -415,12 +510,13 @@ class Bridge:
             )
             if reservation is None:
                 if session:
-                    self.state.fail(session[0])
+                    self.state.fail(session[0], self.bot_id)
                 self.reject(message, "admission_limited")
                 await self.send(
                     message.channel,
                     "Bridge: request limit reached; wait before trying again.",
                     message,
+                    key=f"{message.id}:limit",
                 )
                 return
             if private:
@@ -435,6 +531,7 @@ class Bridge:
                 await self.send(
                     destination,
                     f"Bridge: accepted private {kind} request {message.id}.",
+                    key=f"{message.id}:accepted",
                 )
                 if work:
                     text = re.sub(r"^/work\s*", "", text, flags=re.I).strip()
@@ -473,6 +570,7 @@ class Bridge:
                 message.channel,
                 "Bridge: queued; replies will reference your original message.",
                 message,
+                key=f"{message.id}:queued",
             )
             await asyncio.wait_for(self.lock.acquire(), self.config["queue_wait_seconds"])
             acquired = True
@@ -552,7 +650,7 @@ class Bridge:
                     self.log(
                         f"Request {message.id} next participant {NAMES.get(bot, 'A participant')} skipped: {reason}"
                     )
-                marker = self.state.advance(session[0], self.bot_id, next_bot)
+                marker = self.state.prepare(session[0], self.bot_id, next_bot)
                 if marker:
                     suffix = f"\n\n<@{next_bot}> {marker}"
                 elif decision == "stop" and session[1] > 1:
@@ -574,18 +672,28 @@ class Bridge:
                     suffix = "\n\n_(Discussion complete.)_"
             chunks = chunk_message(reply, limit=1750)
             chunks[-1] += suffix
+            last = len(chunks) - 1
             for index, chunk in enumerate(chunks):
+                key = (
+                    f"{session[0]}:{session[1]}:{index}"
+                    if session
+                    else f"{message.id}:reply:{index}"
+                )
+                progress["final"] = index == last
                 await self.send(
                     destination,
                     chunk,
                     message if not private else None,
-                    next_bot if index == len(chunks) - 1 else None,
+                    next_bot if index == last else None,
+                    key=key,
+                    intent=(session[0] if session else None, index == last),
                 )
             if private and destination.id != message.channel.id:
                 await self.send(
                     message.channel,
                     f"Bridge: {kind} result delivered privately to the owner.",
                     message,
+                    key=f"{message.id}:private",
                 )
             self.health.update(
                 last_success=time.time(),
@@ -595,13 +703,13 @@ class Bridge:
             self.record_outcome("invalid_control" if decision == "invalid" else "completed")
             self.log(f"Request {message.id} completed ({len(reply)} characters), private={private}")
         except asyncio.CancelledError:
-            if session:
-                self.state.fail(session[0])
+            if session and not progress.get("final"):
+                self.state.fail(session[0], self.bot_id)
             self.record_outcome("cancelled")
             raise
         except Exception as exc:
-            if session:
-                self.state.fail(session[0])
+            if session and not (progress.get("final") and isinstance(exc, DeliveryUnknown)):
+                self.state.fail(session[0], self.bot_id)
             error_code, outcome, limit_type, resets_at = classify(exc, progress["stage"])
             self.health.update(
                 last_error=error_code, requests_failed=self.health["requests_failed"] + 1
@@ -623,7 +731,7 @@ class Bridge:
             else:
                 notice = "Bridge: request failed; details are recorded locally. Please try again."
             try:
-                await self.send(message.channel, notice, message)
+                await self.send(message.channel, notice, message, key=f"{message.id}:failure")
             except Exception as send_error:
                 self.log(f"Failure notice could not be sent: {type(send_error).__name__}")
         finally:

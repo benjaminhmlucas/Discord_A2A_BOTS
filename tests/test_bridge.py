@@ -317,7 +317,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
         root = Message(2, "topic", self.channel)
         sid, _ = self.c.state.start(root, C, 5)
-        marker = self.c.state.advance(sid, C, A)
+        marker = self.c.state.prepare(sid, C, A)
         message = Message(3, f"<@{A}> {marker}", self.channel, Author(C, True))
         with ThreadPoolExecutor(max_workers=8) as pool:
             claims = list(pool.map(lambda _: self.a.state.claim(message, A), range(8)))
