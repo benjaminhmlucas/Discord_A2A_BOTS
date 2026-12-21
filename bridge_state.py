@@ -269,12 +269,12 @@ class State:
             db.execute("BEGIN IMMEDIATE")
             return self._commit(db, sid, bot, turn)
 
-    def fail(self, sid, bot):
+    def fail(self, sid, bot, turn):
         with self.connect() as db:
             db.execute(
                 "UPDATE discussions SET status='failed',busy=0,token='',pending_token='' "
-                "WHERE id=? AND target=? AND status='active'",
-                (sid, bot),
+                "WHERE id=? AND target=? AND remaining=? AND status='active'",
+                (sid, bot, turn),
             )
 
     def intend(self, nonce, bot, channel, chain, turn, request, digest, final):

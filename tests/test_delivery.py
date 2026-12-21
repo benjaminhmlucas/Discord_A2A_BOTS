@@ -114,9 +114,9 @@ def test_commit_publishes_the_handoff_and_completion(tmp_path):
 def test_fail_only_touches_the_current_holder(tmp_path):
     database = State(tmp_path / "state.sqlite3", config())
     sid, _ = database.start(Message(1, "topic", Channel()), C, 3)
-    database.fail(sid, A)
+    database.fail(sid, A, 3)
     assert rows(database.path, "SELECT status FROM discussions") == [{"status": "active"}]
-    database.fail(sid, C)
+    database.fail(sid, C, 3)
     assert rows(database.path, "SELECT status FROM discussions") == [{"status": "failed"}]
 
 
@@ -230,6 +230,22 @@ def test_claiming_from_the_post_records_the_senders_final_delivery(tmp_path):
     ]
     assert database.recorded(C, 301) == {7}
     assert database.recorded(C, 302) == set()
+
+
+def test_a_stale_failure_cannot_stop_a_newer_turn(tmp_path):
+    database = State(tmp_path / "state.sqlite3", config())
+    channel = Channel()
+    sid, _ = database.start(Message(1, "topic", channel), C, 3)
+    forward = database.prepare(sid, C, A)
+    assert database.commit(sid, C, 3) is True
+    assert database.claim(Message(2, forward, channel, Author(C, True)), A) == (sid, 2)
+    back = database.prepare(sid, A, C)
+    assert database.commit(sid, A, 2) is True
+    assert database.claim(Message(3, back, channel, Author(A, True)), C) == (sid, 1)
+    database.fail(sid, C, 3)
+    assert rows(database.path, "SELECT status FROM discussions") == [{"status": "active"}]
+    database.fail(sid, C, 1)
+    assert rows(database.path, "SELECT status FROM discussions") == [{"status": "failed"}]
 
 
 class Delivery(unittest.IsolatedAsyncioTestCase):
@@ -584,3 +600,53 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row["status"], row["target"], row["busy"]), ("active", A, 0))
         self.assertEqual(self.deliveries()[0]["status"], "sent")
         self.assertEqual(self.c.sending, set())
+
+    def refusing(self, between=None):
+        refused = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied")
+        posted = []
+
+        class Refusing(Discord):
+            async def send(self, text, **kwargs):
+                if not MARKER.search(text):
+                    return await super().send(text, **kwargs)
+                self.calls.append((text, kwargs.get("nonce")))
+                if not posted:
+                    posted.append(await Channel.send(self, text, **kwargs))
+                    raise asyncio.TimeoutError()
+                if between is not None:
+                    between(posted[0])
+                raise refused
+
+        return Refusing(), posted
+
+    async def test_a_refused_retry_after_a_timeout_leaves_the_handoff_claimable(self):
+        self.enable()
+        channel, posted = self.refusing()
+        await self.c.handle(Message(1, f"<@{C}> /discuss 3 topic", channel))
+        self.assertEqual(len([t for t, _ in channel.calls if MARKER.search(t)]), 2)
+        row = self.discussion()
+        self.assertEqual((row["status"], row["busy"], row["target"]), ("active", 1, C))
+        [record] = self.deliveries()
+        self.assertEqual((record["final"], record["status"]), (1, "pending"))
+        self.assertEqual(self.c.health["last_outcome"]["outcome"], "delivery_unknown")
+        self.assertEqual(self.a.state.claim(posted[0], A), (row["id"], 2))
+        self.assertEqual(self.deliveries()[0]["status"], "sent")
+
+    async def test_a_refused_retry_cannot_stop_the_turn_that_followed(self):
+        self.enable()
+        state = self.c.state
+
+        def round_trip(message):
+            sid = self.discussion()["id"]
+            self.assertEqual(state.claim(message, A), (sid, 2))
+            back = state.prepare(sid, A, C)
+            self.assertTrue(state.commit(sid, A, 2))
+            self.assertEqual(
+                state.claim(Message(90, back, message.channel, Author(A, True)), C), (sid, 1)
+            )
+
+        channel, _ = self.refusing(round_trip)
+        await self.c.handle(Message(1, f"<@{C}> /discuss 3 topic", channel))
+        row = self.discussion()
+        self.assertEqual((row["status"], row["busy"], row["target"]), ("active", 1, C))
+        self.assertEqual(row["remaining"], 1)

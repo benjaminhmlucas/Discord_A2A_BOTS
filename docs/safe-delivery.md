@@ -21,7 +21,7 @@ The heartbeat's expiry notice is unchanged and still gets a random nonce from di
 
 A send that times out, loses its connection or gets a Discord server error is sent again with the same nonce, up to three attempts, waiting 1 and then 2 seconds. A retry happens only while the whole send, including the next attempt's full `send_seconds`, still fits inside `collaboration.delivery_window_seconds` (default 120) from the first attempt. Discord describes its de-duplication window only as "the past few minutes", so the default stays well inside it.
 
-Other errors, such as a permission refusal, are not retried. When retries run out, the outcome is `delivery_unknown`.
+Other errors, such as a permission refusal, are not retried. When retries run out, the outcome is `delivery_unknown`. A refusal on a retry also counts as `delivery_unknown`, because an earlier attempt that timed out may already have been posted.
 
 ## Recording intent
 
@@ -42,10 +42,10 @@ Failure handling depends on where delivery stopped:
 | Where | Result |
 |---|---|
 | Before the final chunk is sent, including an unknown or refused earlier chunk | The discussion stops. No handoff marker was posted. |
-| The final chunk is refused | The discussion stops. |
-| The final chunk's outcome is unknown, or the request is cancelled while it is being sent | The discussion waits. Expiry leaves it alone while the final chunk is unresolved. |
+| The final chunk is refused on its first attempt | The discussion stops. |
+| The final chunk's outcome is unknown, including a refusal after an attempt timed out, or the request is cancelled while it is being sent | The discussion waits. Expiry leaves it alone while the final chunk is unresolved. |
 
-A bot can only fail a discussion turn that it holds, so a late failure in the sender cannot undo a turn the next participant has already claimed. Each delivery record is also tied to the turn it was sent for: a confirmation or a "not found" result for an earlier turn never commits, completes or stops a later turn, even when the same bot holds the discussion again.
+A bot can only fail the discussion turn it is working on: the failure names the bot and the turn number, so a late failure cannot undo a turn the next participant has already claimed, or a later turn the same bot holds again. Each delivery record is also tied to the turn it was sent for: a confirmation or a "not found" result for an earlier turn never commits, completes or stops a later turn, even when the same bot holds the discussion again.
 
 ## Resolving an unknown delivery
 
@@ -76,12 +76,12 @@ A turn that was never confirmed is not resent after a restart, because the reply
 | Criterion | Tests |
 |---|---|
 | Every post carries a stable nonce, and reply chunks are recorded before sending | `tests/test_delivery.py`: `test_every_reply_chunk_carries_a_stable_nonce_and_record`, `test_nonces_are_stable_short_and_distinct`, `test_delivery_records_commit_the_final_chunk_atomically` |
-| A resend inside the window reuses the nonce and creates no duplicate | `test_a_resend_inside_the_window_reuses_the_nonce_without_a_duplicate`, `test_a_send_never_retries_past_the_window`, `test_a_refused_final_send_is_not_retried_and_stops_the_chain` |
+| A resend inside the window reuses the nonce and creates no duplicate | `test_a_resend_inside_the_window_reuses_the_nonce_without_a_duplicate`, `test_a_send_never_retries_past_the_window`, `test_a_refused_final_send_is_not_retried_and_stops_the_chain`, `test_a_refused_retry_after_a_timeout_leaves_the_handoff_claimable` |
 | State advances only after Discord confirms, and the next participant can claim from the post | `test_state_advances_only_after_discord_confirms`, `test_the_next_bot_can_claim_before_the_sender_commits`, `test_a_prepared_handoff_is_claimable_only_from_the_posted_message`, `test_commit_publishes_the_handoff_and_completion`, `test_fail_only_touches_the_current_holder` |
 | Crash windows: before dispatch, during multi-chunk publication, after remote acceptance and before the local receipt | `test_cancellation_before_the_final_send_stops_the_chain`, `test_an_unknown_middle_chunk_stops_the_chain_without_a_handoff`, `test_exhausted_retries_leave_the_final_handoff_waiting`, `test_cancellation_during_the_final_send_leaves_the_chain_waiting`, `test_expiry_waits_for_an_unresolved_final_delivery` |
 | After the window, history is checked before anything else happens | `test_history_confirms_an_unresolved_final_delivery`, `test_a_missing_reply_outside_a_discussion_is_recorded_without_a_notice`, `test_history_without_the_post_stops_the_chain_with_a_notice`, `test_a_missing_post_in_an_uncached_channel_is_resolved_without_a_notice`, `test_undelivered_fails_only_the_chain_held_by_the_sender`, `test_unresolved_waits_for_the_window_and_backs_off` |
 | An unreachable check waits, retries with backoff and resumes on its own | `test_an_unreachable_check_backs_off_and_resumes_on_its_own` |
-| A late confirmation or "not found" result only affects the turn it was sent for | `test_a_late_confirmation_cannot_end_a_newer_turn`, `test_a_late_delivery_record_only_moves_the_turn_it_was_sent_for`, `test_claiming_from_the_post_records_the_senders_final_delivery`, `test_reply_records_keep_the_turn_and_request_they_answer` |
+| A late confirmation or "not found" result only affects the turn it was sent for | `test_a_late_confirmation_cannot_end_a_newer_turn`, `test_a_late_delivery_record_only_moves_the_turn_it_was_sent_for`, `test_claiming_from_the_post_records_the_senders_final_delivery`, `test_reply_records_keep_the_turn_and_request_they_answer`, `test_a_stale_failure_cannot_stop_a_newer_turn`, `test_a_refused_retry_cannot_stop_the_turn_that_followed` |
 | A busy channel cannot make a delivered post look missing | `test_a_busy_channel_is_scanned_across_the_whole_delivery_window` |
 | An identical or unrelated post cannot confirm a missing one | `test_an_identical_earlier_reply_does_not_confirm_a_missing_post`, `test_history_matches_must_answer_the_same_request_with_the_same_nonce` |
 | A database error after Discord accepts the post keeps the delivery recoverable | `test_a_lost_receipt_after_discord_accepts_leaves_the_handoff_claimable` |

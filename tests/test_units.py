@@ -198,6 +198,6 @@ def test_state_invalid_transitions_claims_and_root_lookup(tmp_path):
     assert database.claim(bot_message, A) is None
     bot_message.content = marker.replace(":2]", ":99]")
     assert database.claim(bot_message, A) is None
-    database.fail(sid, C)
+    database.fail(sid, C, 3)
     with pytest.raises(RuntimeError):
         database.prepare(sid, C, A)

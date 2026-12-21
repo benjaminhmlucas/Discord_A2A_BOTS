@@ -341,6 +341,10 @@ class Bridge:
                     raise DeliveryUnknown(type(exc).__name__) from exc
                 self.log(f"Send retry {attempt} with the same nonce after {type(exc).__name__}")
                 await asyncio.sleep(pause)
+            except Exception as exc:
+                if attempt:
+                    raise DeliveryUnknown(type(exc).__name__) from exc
+                raise
 
     async def find_post(self, row):
         channel = self.client.get_channel(row["channel"]) or await self.client.fetch_channel(
@@ -495,7 +499,7 @@ class Bridge:
                 return
         if self.state.seen(self.bot_id, message.id):
             if session:
-                self.state.fail(session[0], self.bot_id)
+                self.state.fail(session[0], self.bot_id, session[1])
             return
         try:
             work = authorize_work(text, message, self.bot_id, CODEX_APP_ID, self.config)
@@ -508,7 +512,7 @@ class Bridge:
             kind = "memory" if private_memory else "MCP tool list" if tool_list else "work"
         except WorkDenied as denied:
             if session:
-                self.state.fail(session[0], self.bot_id)
+                self.state.fail(session[0], self.bot_id, session[1])
             self.reject(message, "denied")
             await self.send(message.channel, str(denied), message, key=f"{message.id}:denied")
             return
@@ -535,7 +539,7 @@ class Bridge:
             session = self.state.start(message, self.bot_id, turns)
         if self.pending >= self.config["queue_capacity"]:
             if session:
-                self.state.fail(session[0], self.bot_id)
+                self.state.fail(session[0], self.bot_id, session[1])
             self.reject(message, "admission_limited")
             await self.send(
                 message.channel,
@@ -554,7 +558,7 @@ class Bridge:
             )
             if reservation is None:
                 if session:
-                    self.state.fail(session[0], self.bot_id)
+                    self.state.fail(session[0], self.bot_id, session[1])
                 self.reject(message, "admission_limited")
                 await self.send(
                     message.channel,
@@ -752,12 +756,12 @@ class Bridge:
             self.log(f"Request {message.id} completed ({len(reply)} characters), private={private}")
         except asyncio.CancelledError:
             if session and not progress.get("final"):
-                self.state.fail(session[0], self.bot_id)
+                self.state.fail(session[0], self.bot_id, session[1])
             self.record_outcome("cancelled")
             raise
         except Exception as exc:
             if session and not (progress.get("final") and isinstance(exc, DeliveryUnknown)):
-                self.state.fail(session[0], self.bot_id)
+                self.state.fail(session[0], self.bot_id, session[1])
             error_code, outcome, limit_type, resets_at = classify(exc, progress["stage"])
             self.health.update(
                 last_error=error_code, requests_failed=self.health["requests_failed"] + 1
