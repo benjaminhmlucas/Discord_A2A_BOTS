@@ -34,8 +34,9 @@ class State:
             CREATE INDEX IF NOT EXISTS provider_budget_bot ON provider_budget(bot);
             CREATE TABLE IF NOT EXISTS quota_migrations(name TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS deliveries(nonce TEXT PRIMARY KEY, bot INTEGER,
-              channel INTEGER, chain TEXT, digest TEXT, final INTEGER, status TEXT,
-              message INTEGER, at REAL, next_check REAL, checks INTEGER);
+              channel INTEGER, chain TEXT, turn INTEGER, request INTEGER, digest TEXT,
+              final INTEGER, status TEXT, message INTEGER, at REAL, next_check REAL,
+              checks INTEGER);
             CREATE INDEX IF NOT EXISTS deliveries_open ON deliveries(bot, status);
             """)
             db.execute("BEGIN IMMEDIATE")
@@ -208,6 +209,12 @@ class State:
                         now,
                     ),
                 ).rowcount
+                if updated:
+                    db.execute(
+                        "UPDATE deliveries SET status='sent',message=? WHERE chain=? AND bot=? "
+                        "AND turn=? AND final=1 AND status='pending'",
+                        (message.id, sid, message.author.id, n + 1),
+                    )
             return (sid, n) if updated else None
 
     def prepare(self, sid, bot, target):
@@ -234,9 +241,15 @@ class State:
             )
             return f"`[bridge:{sid}:{token}:{n}]`"
 
-    def _commit(self, db, sid, bot):
+    def _commit(self, db, sid, bot, turn):
         row = db.execute("SELECT * FROM discussions WHERE id=?", (sid,)).fetchone()
-        if not row or row["status"] != "active" or not row["busy"] or row["target"] != bot:
+        if (
+            not row
+            or row["status"] != "active"
+            or not row["busy"]
+            or row["target"] != bot
+            or row["remaining"] != turn
+        ):
             return False
         if not row["pending_token"]:
             db.execute(
@@ -251,10 +264,10 @@ class State:
         )
         return True
 
-    def commit(self, sid, bot):
+    def commit(self, sid, bot, turn):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            return self._commit(db, sid, bot)
+            return self._commit(db, sid, bot, turn)
 
     def fail(self, sid, bot):
         with self.connect() as db:
@@ -264,11 +277,11 @@ class State:
                 (sid, bot),
             )
 
-    def intend(self, nonce, bot, channel, chain, digest, final):
+    def intend(self, nonce, bot, channel, chain, turn, request, digest, final):
         with self.connect() as db:
             db.execute(
-                "INSERT OR IGNORE INTO deliveries VALUES (?,?,?,?,?,?,'pending',NULL,?,0,0)",
-                (nonce, bot, channel, chain, digest, int(final), time.time()),
+                "INSERT OR IGNORE INTO deliveries VALUES (?,?,?,?,?,?,?,?,'pending',NULL,?,0,0)",
+                (nonce, bot, channel, chain, turn, request, digest, int(final), time.time()),
             )
 
     def delivered(self, nonce, message):
@@ -281,7 +294,7 @@ class State:
                 "UPDATE deliveries SET status='sent',message=? WHERE nonce=?", (message, nonce)
             )
             if row["chain"] and row["final"]:
-                return self._commit(db, row["chain"], row["bot"])
+                return self._commit(db, row["chain"], row["bot"], row["turn"])
             return False
 
     def undelivered(self, nonce):
@@ -294,11 +307,22 @@ class State:
             return (
                 db.execute(
                     "UPDATE discussions SET status='failed',busy=0,token='',pending_token='' "
-                    "WHERE id=? AND target=? AND status='active'",
-                    (row["chain"], row["bot"]),
+                    "WHERE id=? AND target=? AND remaining=? AND status='active'",
+                    (row["chain"], row["bot"], row["turn"]),
                 ).rowcount
                 == 1
             )
+
+    def recorded(self, bot, channel):
+        with self.connect() as db:
+            return {
+                row[0]
+                for row in db.execute(
+                    "SELECT message FROM deliveries WHERE bot=? AND channel=? "
+                    "AND message IS NOT NULL",
+                    (bot, channel),
+                )
+            }
 
     def unresolved(self, bot, window):
         now = time.time()

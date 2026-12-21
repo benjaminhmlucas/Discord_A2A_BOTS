@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import re
+import sqlite3
 import time
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -66,6 +67,7 @@ STAGE_OUTCOMES = {
 
 SEND_ATTEMPTS = 3
 DELIVERY_WINDOW = 120
+CLOCK_SKEW = 60
 RETRYABLE_SEND = (asyncio.TimeoutError, aiohttp.ClientError, discord.DiscordServerError)
 
 
@@ -201,6 +203,7 @@ class Bridge:
             "last_outcome": None,
         }
         self.background = None
+        self.sending = set()
 
     def delivery_window(self):
         return self.config.get("collaboration", {}).get("delivery_window_seconds", DELIVERY_WINDOW)
@@ -295,18 +298,41 @@ class Bridge:
         if reference is not None:
             kwargs["reference"] = reference.to_reference(fail_if_not_exists=False)
         nonce = nonce_for(self.bot_id, key)
+        self.sending.add(nonce)
+        try:
+            if intent is not None:
+                chain, turn, final = intent
+                self.state.intend(
+                    nonce,
+                    self.bot_id,
+                    destination.id,
+                    chain,
+                    turn,
+                    reference.id if reference is not None else None,
+                    digest(text),
+                    final,
+                )
+            sent = await self.attempt(destination, text, nonce, kwargs)
+        finally:
+            self.sending.discard(nonce)
         if intent is not None:
-            self.state.intend(
-                nonce, self.bot_id, destination.id, intent[0], digest(text), intent[1]
-            )
+            try:
+                self.state.delivered(nonce, sent.id)
+            except sqlite3.Error as exc:
+                self.log(
+                    f"Delivery receipt not recorded after {type(exc).__name__}; "
+                    "the channel history check will confirm it"
+                )
+        return sent
+
+    async def attempt(self, destination, text, nonce, kwargs):
         window = self.delivery_window()
         started, attempt = time.monotonic(), 0
         while True:
             try:
-                sent = await asyncio.wait_for(
+                return await asyncio.wait_for(
                     destination.send(text, nonce=nonce, **kwargs), self.config["send_seconds"]
                 )
-                break
             except RETRYABLE_SEND as exc:
                 attempt += 1
                 pause = 2 ** (attempt - 1)
@@ -315,23 +341,41 @@ class Bridge:
                     raise DeliveryUnknown(type(exc).__name__) from exc
                 self.log(f"Send retry {attempt} with the same nonce after {type(exc).__name__}")
                 await asyncio.sleep(pause)
-        if intent is not None:
-            self.state.delivered(nonce, sent.id)
-        return sent
 
     async def find_post(self, row):
         channel = self.client.get_channel(row["channel"]) or await self.client.fetch_channel(
             row["channel"]
         )
-        after = datetime.fromtimestamp(row["at"] - 60, timezone.utc)
-        async for posted in channel.history(limit=100, after=after):
-            if posted.author.id == self.bot_id and digest(posted.content) == row["digest"]:
+        after = datetime.fromtimestamp(row["at"] - CLOCK_SKEW, timezone.utc)
+        before = datetime.fromtimestamp(
+            row["at"] + self.delivery_window() + self.config["send_seconds"] + CLOCK_SKEW,
+            timezone.utc,
+        )
+        taken = self.state.recorded(self.bot_id, row["channel"])
+        async for posted in channel.history(limit=None, after=after, before=before):
+            if self.belongs(posted, row, taken):
                 return posted.id
         return None
+
+    def belongs(self, posted, row, taken):
+        nonce = getattr(posted, "nonce", None)
+        reference = getattr(posted, "reference", None)
+        return (
+            posted.author.id == self.bot_id
+            and posted.id not in taken
+            and (nonce is None or str(nonce) == row["nonce"])
+            and (
+                row["request"] is None
+                or (reference is not None and reference.message_id == row["request"])
+            )
+            and digest(posted.content) == row["digest"]
+        )
 
     async def resolve_deliveries(self):
         window = self.delivery_window()
         for row in self.state.unresolved(self.bot_id, window):
+            if row["nonce"] in self.sending:
+                continue
             try:
                 found = await asyncio.wait_for(self.find_post(row), self.config["send_seconds"])
             except Exception as exc:
@@ -686,7 +730,11 @@ class Bridge:
                     message if not private else None,
                     next_bot if index == last else None,
                     key=key,
-                    intent=(session[0] if session else None, index == last),
+                    intent=(
+                        session[0] if session else None,
+                        session[1] if session else None,
+                        index == last,
+                    ),
                 )
             if private and destination.id != message.channel.id:
                 await self.send(
