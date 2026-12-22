@@ -33,8 +33,8 @@ ACTION_PINS = {
     "actions/setup-python": "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
     "actions/setup-node": "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
     "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-    "github/codeql-action/init": "915412ff23e8b7659517e607487dbeae018f2934",
-    "github/codeql-action/analyze": "915412ff23e8b7659517e607487dbeae018f2934",
+    "github/codeql-action/init": "536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+    "github/codeql-action/analyze": "536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
 }
 JOB_KEYS = {"name", "runs-on", "timeout-minutes", "permissions", "strategy", "steps"}
 STEP_KEYS = {"name", "id", "uses", "with", "run", "env", "if"}
