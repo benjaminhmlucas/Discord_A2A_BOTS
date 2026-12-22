@@ -4,7 +4,7 @@ Each identity launcher selects its configured bot ID and calls the shared Discor
 
 The consumer checks the channel and numeric authorization, captures the original request and earlier history, redacts marked private values, and waits for a bounded queue slot. It calls the selected provider under a deadline, filters public output, and sends replies with restricted Discord mentions.
 
-For a discussion, SQLite stores content-free transaction metadata. The next connected participant gets a fresh one-use handoff token. Duplicate or forged handoffs cannot advance the same transaction. Completion, expiry and failure close the chain.
+For a discussion, SQLite stores content-free transaction metadata. The next connected participant gets a fresh one-use handoff token. Duplicate or forged handoffs cannot advance the same transaction. A turn is handed over only after Discord confirms the post that carries the handoff, and every post uses a stable nonce so a retry cannot post twice ([safe delivery](safe-delivery.md)). Completion, expiry and failure close the chain.
 
 Codex and Claude run isolated CLI subprocesses; Gemini uses bounded HTTP requests. Windows process protection prevents duplicate identities in the same checkout and terminates inherited descendants when a bot process exits.
 

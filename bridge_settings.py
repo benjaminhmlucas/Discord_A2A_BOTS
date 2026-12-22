@@ -73,18 +73,26 @@ def validate_runtime_config(
     collaboration = config.get("collaboration", {"phase1": False})
     if (
         not isinstance(collaboration, dict)
-        or not {"phase1"} <= set(collaboration) <= {"phase1", "usage_ttl_seconds"}
+        or not {"phase1"}
+        <= set(collaboration)
+        <= {"phase1", "usage_ttl_seconds", "delivery_window_seconds"}
         or type(collaboration["phase1"]) is not bool
     ):
         raise ValueError(
-            "collaboration must contain the Boolean phase1 and optionally usage_ttl_seconds"
+            "collaboration must contain the Boolean phase1 and optionally usage_ttl_seconds "
+            "and delivery_window_seconds"
         )
-    collaboration = {"usage_ttl_seconds": 600, **collaboration}
+    collaboration = {"usage_ttl_seconds": 600, "delivery_window_seconds": 120, **collaboration}
     if (
         type(collaboration["usage_ttl_seconds"]) is not int
         or not 60 <= collaboration["usage_ttl_seconds"] <= 86400
     ):
         raise ValueError("usage_ttl_seconds must be an integer from 60 to 86400")
+    if (
+        type(collaboration["delivery_window_seconds"]) is not int
+        or not 30 <= collaboration["delivery_window_seconds"] <= 300
+    ):
+        raise ValueError("delivery_window_seconds must be an integer from 30 to 300")
     config["collaboration"] = collaboration
     if set(ids) != identities:
         raise ValueError(
