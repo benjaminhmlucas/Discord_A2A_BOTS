@@ -1,9 +1,3 @@
-"""Adversarial auth regressions using real grants, transports and Discord consumer.
-
-Only the native OS credential boundary is substituted, with explicit read/delete
-faults. All credentials, HTTP servers, browser callbacks and providers are synthetic.
-"""
-
 import asyncio
 import json
 
@@ -15,7 +9,7 @@ from bridge_credentials import CredentialError, PARTS
 from bridge_mcp import AuthorizationRejected
 from test_bridge import Bridge, Channel, Client, Message
 from test_capabilities import C, config_for
-from test_oauth_grants import MemoryCredentials, OAuthService, browser, oauth_config
+from test_oauth_grants import MemoryCredentials, OAuthService, browser, signin_config
 
 
 class FaultyNativeBoundary(MemoryCredentials):
@@ -53,7 +47,7 @@ def test_native_logout_failure_does_not_reactivate_grant(tmp_path, operation):
     async def scenario():
         async with OAuthService() as service:
             native = FaultyNativeBoundary()
-            caps = synthetic_caps(oauth_config(service.origin), tmp_path, native)
+            caps = synthetic_caps(signin_config(service.origin), tmp_path, native)
             auth, profile = caps.authentication, caps.registry.profile("docs")
             binding = auth.binding("docs", profile)
             reference = profile["authentication"]["credential"]
@@ -82,7 +76,7 @@ def test_late_rejection_cannot_create_or_reactivate_a_grant(tmp_path):
     async def scenario():
         async with OAuthService() as service:
             native = MemoryCredentials()
-            caps = synthetic_caps(oauth_config(service.origin), tmp_path, native)
+            caps = synthetic_caps(signin_config(service.origin), tmp_path, native)
             auth, profile = caps.authentication, caps.registry.profile("docs")
             reference = profile["authentication"]["credential"]
             binding = auth.binding("docs", profile)
@@ -126,7 +120,7 @@ def test_late_old_401_cannot_expire_newer_signin(tmp_path):
     async def scenario():
         async with DelayedOldRejection() as service:
             native = MemoryCredentials()
-            caps = synthetic_caps(oauth_config(service.origin), tmp_path, native)
+            caps = synthetic_caps(signin_config(service.origin), tmp_path, native)
             auth, profile = caps.authentication, caps.registry.profile("docs")
             binding = auth.binding("docs", profile)
             reference = profile["authentication"]["credential"]
