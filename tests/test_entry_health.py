@@ -160,10 +160,6 @@ def health_fixture(root):
     (root / "log_management_state.json").write_text(
         '{"status":"ok","errors":[],"inventory_complete":true}'
     )
-    module = root / ".pm2/modules/pm2-logrotate/node_modules/pm2-logrotate/app.js"
-    module.parent.mkdir(parents=True)
-    module.write_text("val === true || val === 'true'; val === false || val === 'false'")
-    return module
 
 
 @pytest.mark.parametrize(
@@ -177,13 +173,11 @@ def health_fixture(root):
         "log_errors",
         "budget_failed",
         "inventory_partial",
-        "bad_module",
-        "missing_module",
         "low_disk",
     ],
 )
 def test_health_diagnostics(tmp_path, mode):
-    module = health_fixture(tmp_path)
+    health_fixture(tmp_path)
     if mode == "provider_error":
         path = tmp_path / f"runtime_state/health_{C}.json"
         data = json.loads(path.read_text())
@@ -203,10 +197,6 @@ def test_health_diagnostics(tmp_path, mode):
         (tmp_path / "log_management_state.json").write_text(
             '{"errors":[],"status":"ok","inventory_complete":false}'
         )
-    elif mode == "bad_module":
-        module.write_text("unpatched fixture")
-    elif mode == "missing_module":
-        module.unlink()
     with (
         patch.dict(os.environ, PM2_HOME=str(tmp_path / ".pm2")),
         patch.object(

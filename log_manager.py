@@ -1,31 +1,27 @@
-"""Aggregate retention for PM2/BotBridge logs. Never scans arbitrary project files."""
-
 import argparse
+import gzip
 import json
+import os
 import re
+import shutil
 import stat
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from log_config import load as load_config
+from log_handoff import UNMANAGED, Pm2Handoff, unavailable
+
 LOG_NAME = re.compile(r".+\.log(?:\.\d+)?(?:\.gz)?$", re.IGNORECASE)
 TRANSCRIPTS = ("codex_incoming.md", "codex_discord_log.md", "incoming.md")
-
-
-def load_config(path):
-    config = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    limits = [
-        config[k]
-        for k in ("cleanup_target_bytes", "cleanup_trigger_bytes", "aggregate_limit_bytes")
-    ]
-    if not (0 < limits[0] < limits[1] < limits[2]):
-        raise ValueError("Require target < trigger < total budget")
-    if not (0 < config["active_tail_bytes"] <= config["max_active_file_bytes"] < limits[0]):
-        raise ValueError("Invalid active-file limits")
-    if not 1 <= config["interval_seconds"] <= 60:
-        raise ValueError("Invalid polling interval")
-    return config
+STAMP = "%Y-%m-%d_%H-%M-%S"
+CHUNK = 1024 * 1024
+ARCHIVE_SUFFIXES = (".open.log", ".log", ".log.gz")
+ARCHIVE_NAME = re.compile(
+    r"(?P<log>.+)__\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?"
+    r"(?P<state>\.open\.log|\.log|\.log\.gz)"
+)
 
 
 def _inventory_error(errors, path, exc):
@@ -55,12 +51,11 @@ def inventory(config, errors=None):
             try:
                 info = path.lstat()
             except FileNotFoundError:
-                continue  # Concurrent rotator renamed/deleted an entry.
+                continue
             except OSError as exc:
                 _inventory_error(errors, path, exc)
                 continue
             try:
-                # No recursive traversal, symlinks, junctions, or other reparse points.
                 if (
                     not stat.S_ISREG(info.st_mode)
                     or path.is_symlink()
@@ -83,6 +78,7 @@ def inventory(config, errors=None):
                     "bytes": info.st_size,
                     "mtime": info.st_mtime,
                     "archive": archive,
+                    "rotate": bool(scope.get("rotate", False)),
                     "scope": str(root),
                 }
             )
@@ -104,9 +100,7 @@ def _checked_path(item):
 
 
 def trim_tail(item, keep_bytes):
-    """Keep recent complete lines using in-place truncate, preserving open writers."""
     path = _checked_path(item)
-    # Bound read size even if a historical file is enormous; never copy its full body.
     with path.open("r+b") as stream:
         stream.seek(0, 2)
         original = stream.tell()
@@ -127,18 +121,105 @@ def trim_tail(item, keep_bytes):
     return original - len(tail)
 
 
-def enforce(config):
+def archive_name(path, now):
+    stem = path.name[:-4] + "__" + datetime.fromtimestamp(now).strftime(STAMP)
+    name, counter = stem, 1
+    while any(path.with_name(name + suffix).exists() for suffix in ARCHIVE_SUFFIXES):
+        name, counter = f"{stem}-{counter}", counter + 1
+    return name
+
+
+def compress(item):
+    path = _checked_path(item)
+    target = path.with_name(path.name + ".gz")
+    temporary = path.with_name(path.name[:-4] + ".tmp.log.gz")
+    modified = path.stat().st_mtime
+    try:
+        with path.open("rb") as source, gzip.open(temporary, "wb") as archive:
+            shutil.copyfileobj(source, archive, CHUNK)
+        os.utime(temporary, (modified, modified))
+        temporary.replace(target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    path.unlink()
+    return {"action": "compress_archive", "path": str(target), "bytes": item["bytes"]}
+
+
+def request_handoffs(config, items, handoff, actions, errors):
+    due = [
+        item
+        for item in items
+        if item["rotate"] and not item["archive"] and item["bytes"] >= config["rotate_bytes"]
+    ]
+    if not due:
+        return set()
+    now = time.time()
+    requests = [
+        {"path": item["path"], "archive": archive_name(Path(item["path"]), now)} for item in due
+    ]
+    outcomes = handoff(requests)
+    failed = set()
+    for item in due:
+        failure = outcomes[item["path"]]
+        if failure == UNMANAGED:
+            continue
+        if failure:
+            failed.add(item["path"])
+            errors.append({"path": item["path"], "error": "HandoffError", "detail": failure})
+        else:
+            actions.append({"action": "rotate", "path": item["path"], "bytes": item["bytes"]})
+    return failed
+
+
+def finish_archives(config, actions, errors):
+    items = [item for item in inventory(config, []) if item["rotate"]]
+    groups = {}
+    for item in items:
+        match = ARCHIVE_NAME.fullmatch(Path(item["path"]).name)
+        if match:
+            groups.setdefault((item["scope"], match["log"]), []).append((item, match))
+    for group in groups.values():
+        group.sort(key=lambda entry: (entry[0]["mtime"], entry[0]["path"]), reverse=True)
+        for index, (item, match) in enumerate(group):
+            try:
+                if index >= config["retain_archives"]:
+                    _checked_path(item).unlink()
+                    actions.append(
+                        {
+                            "action": "retain_archives",
+                            "path": item["path"],
+                            "removed_bytes": item["bytes"],
+                        }
+                    )
+                elif match["state"] == ".log":
+                    actions.append(compress(item))
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                errors.append({"path": item["path"], "error": type(exc).__name__})
+
+
+def enforce(config, handoff=unavailable):
     actions, errors = [], []
     before = inventory(config, errors)
     before_bytes = sum(f["bytes"] for f in before)
+    failed = request_handoffs(config, before, handoff, actions, errors)
+    rotated = {action["path"] for action in actions}
     now = time.time()
-    # Independent file guard: catches a dead rotator and legacy direct appenders.
     for item in before:
         try:
+            if item["path"] in rotated:
+                continue
             if not item["archive"] and item["bytes"] > config["max_active_file_bytes"]:
                 removed = trim_tail(item, config["active_tail_bytes"])
                 actions.append(
-                    {"action": "trim_oversize", "path": item["path"], "removed_bytes": removed}
+                    {
+                        "action": "trim_oversize",
+                        "path": item["path"],
+                        "removed_bytes": removed,
+                        "reason": "rotation_failed" if item["path"] in failed else "size_limit",
+                    }
                 )
             elif item["archive"] and now - item["mtime"] > config["archive_max_age_days"] * 86400:
                 _checked_path(item).unlink()
@@ -150,16 +231,16 @@ def enforce(config):
                     }
                 )
         except FileNotFoundError:
-            pass  # Another rotator already removed it.
+            pass
         except (OSError, ValueError) as exc:
             errors.append({"path": item["path"], "error": type(exc).__name__})
+    finish_archives(config, actions, errors)
     current = inventory(config, errors)
     total = sum(f["bytes"] for f in current)
     cleanup_required = (
         before_bytes >= config["cleanup_trigger_bytes"] or total >= config["cleanup_trigger_bytes"]
     )
     if cleanup_required:
-        # Delete oldest archives first; preserve active logs whenever possible.
         archives = sorted(
             (f for f in current if f["archive"]), key=lambda f: (f["mtime"], f["path"])
         )
@@ -197,7 +278,12 @@ def enforce(config):
             try:
                 removed = trim_tail(item, keep)
                 actions.append(
-                    {"action": "trim_budget", "path": item["path"], "removed_bytes": removed}
+                    {
+                        "action": "trim_budget",
+                        "path": item["path"],
+                        "removed_bytes": removed,
+                        "reason": "total_budget",
+                    }
                 )
                 total -= removed
             except FileNotFoundError:
@@ -240,8 +326,9 @@ def main():
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     config = load_config(args.config)
+    handoff = Pm2Handoff()
     if args.once:
-        state = enforce(config)
+        state = enforce(config, handoff)
         save_state(config, state)
         print(
             json.dumps(
@@ -259,7 +346,7 @@ def main():
     last_error, last_notice = None, 0
     while True:
         try:
-            state = enforce(config)
+            state = enforce(config, handoff)
             save_state(config, state)
             signature = tuple((e["path"], e["error"]) for e in state["errors"])
             if (

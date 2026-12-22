@@ -1,10 +1,14 @@
-"""Create local settings with user-supplied IDs, without starting bots or storing secrets."""
-
 import argparse
 import json
 from pathlib import Path
 
+from log_config import rotation_defaults
+
 ROOT = Path(__file__).resolve().parent
+DESCRIPTION = (
+    "Create local settings with user-supplied IDs, without starting bots or storing secrets."
+)
+MAX_ACTIVE_FILE_BYTES = 10_485_760
 
 
 def initialize(owner_id, channel_id, codex_id, antigravity_id, claude_id, root=ROOT):
@@ -38,12 +42,20 @@ def initialize(owner_id, channel_id, codex_id, antigravity_id, claude_id, root=R
         "aggregate_limit_bytes": 1_000_000_000,
         "cleanup_trigger_bytes": 900_000_000,
         "cleanup_target_bytes": 750_000_000,
-        "max_active_file_bytes": 10_485_760,
+        "max_active_file_bytes": MAX_ACTIVE_FILE_BYTES,
         "active_tail_bytes": 5_242_880,
         "archive_max_age_days": 14,
         "interval_seconds": 5,
+        **rotation_defaults(MAX_ACTIVE_FILE_BYTES),
         "state_file": str(root / "log_management_state.json"),
-        "scopes": [{"directory": str(path), "include_transcripts": path == root} for path in paths],
+        "scopes": [
+            {
+                "directory": str(path),
+                "include_transcripts": path == root,
+                "rotate": path == root / ".pm2/logs",
+            }
+            for path in paths
+        ],
     }
     (root / "bridge_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     (root / "local_settings.json").write_text(
@@ -64,7 +76,7 @@ def initialize(owner_id, channel_id, codex_id, antigravity_id, claude_id, root=R
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=DESCRIPTION)
     for key in ("owner-id", "channel-id", "codex-id", "antigravity-id", "claude-id"):
         parser.add_argument("--" + key, type=int, required=True)
     args = parser.parse_args()

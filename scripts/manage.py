@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 creation_flags = importlib.import_module("scripts.console_windows").creation_flags
+upgrade_log_config = importlib.import_module("log_config").upgrade
 
 PM2_SWITCHES = set(
     """
@@ -57,6 +58,11 @@ def pm2_command(arguments):
         else:
             return None
     return None
+
+
+def node_path(root, settings):
+    node = Path(shutil.which(settings["node_executable"]) or settings["node_executable"])
+    return node if node.is_absolute() else Path(root) / node
 
 
 def stop_command(proc):
@@ -128,8 +134,7 @@ def manage(action, root=ROOT, pm2_args=(), console=None):
     if action == "start":
         run([python, root / "preflight.py"], root, env)
     settings = json.loads((root / "local_settings.json").read_text(encoding="utf-8"))
-    node = Path(shutil.which(settings["node_executable"]) or settings["node_executable"])
-    node = node if node.is_absolute() else root / node
+    node = node_path(root, settings)
     entry = Path(settings["pm2_cli"])
     entry = entry if entry.is_absolute() else root / entry
     if not Path(node).is_file() or not entry.is_file():
@@ -145,6 +150,7 @@ def manage(action, root=ROOT, pm2_args=(), console=None):
             "save",
             "resurrect",
             "install",
+            "uninstall",
             "set",
             "multiset",
         )
@@ -154,20 +160,9 @@ def manage(action, root=ROOT, pm2_args=(), console=None):
     if action == "pm2":
         run([*pm2, *pm2_args], root, env)
         return
-    run([*pm2, "install", "pm2-logrotate@3.0.1"], root, env)
-    run([python, root / "scripts/fix_logrotate.py"], root, env)
-    run(
-        [
-            *pm2,
-            "multiset",
-            "pm2-logrotate:max_size 10M pm2-logrotate:retain 5 "
-            "pm2-logrotate:compress true pm2-logrotate:workerInterval 5",
-        ],
-        root,
-        env,
-    )
-    run([*pm2, "set", "pm2-logrotate:rotateInterval", "0 0 * * *"], root, env)
-    run([*pm2, "restart", "pm2-logrotate"], root, env)
+    upgrade_log_config(root)
+    if (root / ".pm2/modules/pm2-logrotate/node_modules/pm2-logrotate/package.json").exists():
+        run([*pm2, "uninstall", "pm2-logrotate"], root, env)
     run([*pm2, "start", root / "ecosystem.config.js"], root, env)
     print("Started in repository-local PM2 home. Inspect health and logs before pm2 save.")
 

@@ -99,7 +99,7 @@ on an explicit button press. Its recovery-task removal and status checks pass th
 task name to PowerShell `-Command` only after restricting it to 1-64 characters of
 `[A-Za-z0-9_-]`. See [local-control.md](local-control.md) for its loopback,
 session-secret and error-message boundaries. Dependency audits cover the installed Python development/runtime
-environment and both locked PM2/logrotate graphs, failing on any known advisory.
+environment and the locked PM2 graph, failing on any known advisory.
 
 PM2's namespace adapter patches the internal `God.getMonitorData` method for
 metadata-only recovery queries. Every PM2 upgrade must revalidate that internal
@@ -112,9 +112,9 @@ lookup and operation summaries use metadata instead of blocking Windows WMI metr
 This requires the pinned Client.executeRemote adapter too. Direct PM2 monitoring
 without this opt-in retains normal CPU/memory collection.
 The adapter intentionally requires PM2 7.1.4. A dependency update that
-changes this version must update and retest the adapter and both npm manifests
-together. The production logrotate installer copies the committed manifest and integrity
-lock and runs npm ci with lifecycle scripts disabled; CI audits that same graph.
+changes this version must update and retest the adapter and the npm manifest
+together. The adapter also refuses every PM2 module install: the npm or bun process PM2
+would start throws before it runs, and the real lifecycle test confirms the refusal.
 For 7.1.4, compared with the previously reviewed 7.1.2, the files the adapter depends on
 are byte-identical: `lib/paths.js`, `lib/Client.js`, `lib/God/ActionMethods.js`,
 `lib/API/Modules/NPM.js` and the command-line parser. `lib/God.js` changes how a stop
@@ -126,7 +126,7 @@ shell hardening (GHSA-wg6h-79r6-hmj7, GHSA-47x5-53jc-g6m5; BotBridge installs no
 modules), `pm2.flush` behavior and type definitions. PM2 now depends on `ws` 8.23.1,
 which the shared override already pinned for GHSA-37g9-w4hg-h9qr. `cli-tableau` 2.0.1 is
 now vendored in `modules/cli-tableau` with a prototype pollution fix, dropping `chalk`
-and five transitive packages from both graphs; like the bundled Chokidar copy, npm
+and five transitive packages from the graph; like the bundled Chokidar copy, npm
 overrides and `npm audit` cannot see it. It only formats PM2's CLI tables.
 For 7.1.2, compared with the previously reviewed 7.0.4, the socket-path module and the
 module installer are unchanged. `Client.executeRemote` keeps its signature; the Client
@@ -136,15 +136,14 @@ with a timeout and skips invalid process IDs. The global command-line options th
 `scripts/manage.py` parses are unchanged.
 The actual Windows lifecycle test also disables the metadata flag and checks that
 ordinary process monitoring still returns numeric CPU and memory measurements.
-Both npm graphs keep the shared overrides, including `ip-address` 10.7.4 for
+The PM2 graph keeps its overrides, including `ip-address` 10.7.4 for
 [GHSA-rxp7-6hxx-x8q5](https://github.com/advisories/GHSA-rxp7-6hxx-x8q5).
-Both graphs also pin `semver` 7.8.6 for
+It also pins `semver` 7.8.6 for
 [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6), a ReDoS in range
 parsing published on 2026-12-15. PM2 7.1.4 pins `semver` 7.7.2 exactly, so the override
-replaces it. In the logrotate graph `deep-metrics` requires `semver` ^5.3.0, so a nested
-override gives it the fixed 5.7.3 rather than forcing it across a major version; the PM2
-graph carries the same nested entry, unused there, because both graphs share one override
-list. BotBridge
+replaces it. A nested `deep-metrics` entry gives that package the fixed `semver` 5.7.3;
+it was needed by the retired pm2-logrotate graph and matches nothing now, but stays as a
+guard. BotBridge
 itself never calls semver. PM2 parses ranges only from its own constants, matched against
 Node versions; the one outside value it reads is the daily update check's reply from PM2's
 version server, which it compares as a version with `semver.lt`, not as a range.
@@ -153,15 +152,14 @@ three overrides currently match nothing; they stay as a guard if a later version
 the packages back. PM2 instead ships its own patched copy of Chokidar 3.6.0 for
 `pm2 start --watch`, which npm overrides and `npm audit` cannot see. BotBridge services
 run with `watch: false`, so that copy is not used here.
-pm2-logrotate is pinned at 3.0.1, compared with the previously reviewed 3.0.0 package.
-3.0.1 ships the Boolean setting fix that `scripts/fix_logrotate.py` used to apply,
-so the script now only confirms that exact fixed parser is present and changes nothing.
-Its other changes are in rotation itself: one copy per log file at a time, cleanup of a
-failed archive, retention that matches only that file's own archives, and archives that
-keep the original extension. BotBridge's PM2 logs end in `.log`, so archive names
-are unchanged. Its dependency list is unchanged. The package also adds upstream test
-files that BotBridge does not run.
-The unit suite asserts lock equality and the shared override policy. Auditing known advisories and
+pm2-logrotate was removed in favor of the log manager's own rotation after
+[GHSA-r9w7-75q6-r884](https://github.com/advisories/GHSA-r9w7-75q6-r884), a denial of
+service in `cron-parser` up to 5.10.0. pm2-logrotate 3.0.1, its newest release, reaches
+`cron-parser` 2.18.0 through `node-schedule` 1.3.3, which loads `cron-parser/lib/date` and
+calls `parseExpression`; the only fixed release, 5.10.1, removed both, so no override could
+fix it without breaking rotation. Removing the module also removes its scheduler and the
+`pm2` and `pmx` dependencies it requested at `latest`.
+Auditing known advisories and
 exact coverage do not establish absence of unknown vulnerabilities.
 
 Provider child environments replace inherited `NODE_OPTIONS` with an absolute path to

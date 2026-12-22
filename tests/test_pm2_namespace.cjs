@@ -88,7 +88,7 @@ test('PM2 paths are distinct per home, including nested PM2 module copies', () =
   }
 });
 
-test('only PM2 module npm installation bypasses the shell', () => {
+test('PM2 module installs are refused before any process starts', () => {
   const Module = require('node:module');
   const child = require('child_process');
   const original = child.spawn;
@@ -101,59 +101,11 @@ test('only PM2 module npm installation bypasses the shell', () => {
   try {
     const parent = { filename: path.join(packageRoot, 'lib/API/Modules/NPM.js') };
     const scoped = Module._load('child_process', parent, false);
-    assert.equal(scoped.spawn('npm.cmd', ['install', '--prefix', 'synthetic space & path'], { shell: true }), 'synthetic-spawn');
-    assert.equal(calls[0][0], process.execPath);
-    assert.equal(path.basename(calls[0][1][0]), 'npm-cli.js');
-    assert.equal(calls[0][1].at(-1), 'synthetic space & path');
-    assert.equal(calls[0][2].shell, false);
-    assert.equal(calls[0][2].windowsHide, true);
-    scoped.spawn('bun', ['install'], { shell: false });
-    assert.equal(calls[1][0], 'bun');
-    assert.equal(calls[1][2].windowsHide, true);
+    for (const [command, args] of [ ['npm.cmd', ['install', 'pm2-logrotate@3.0.1', '--prefix', root]],
+      ['bun', ['install', 'any-module', '--cwd', root]], ['node', ['npm-cli.js', 'install', 'x']] ])
+      assert.throws(() => scoped.spawn(command, args, {}), /module installs are disabled/);
+    assert.deepEqual(calls, []);
     assert.equal(Module._load('child_process', null, false), child);
-    const savedHome = process.env.PM2_HOME;
-    process.env.PM2_HOME = root;
-    const destination = path.join(root, 'modules', 'pm2-logrotate');
-    fs.mkdirSync(destination, {recursive:true});
-    try {
-      for (const args of [ ['install','pm2-logrotate@3.0.1'],
-        ['install','pm2-logrotate@3.0.1','--prefix'],
-        ['install','pm2-logrotate@3.0.1','--prefix',root] ])
-        assert.throws(()=>scoped.spawn('npm.cmd',args,{}), /unexpected logrotate/);
-      for (const flag of ['--prefix','--cwd']) {
-        scoped.spawn(flag === '--cwd' ? 'bun' : 'npm.cmd',
-          ['install','pm2-logrotate@3.0.1',flag,destination],{shell:true});
-        const policy=JSON.parse(fs.readFileSync(path.join(destination,'package.json')));
-        assert.equal(policy.dependencies['pm2-logrotate'],'3.0.1');
-        assert.equal(policy.overrides.pm2,'7.1.4');
-        assert.deepEqual(JSON.parse(fs.readFileSync(path.join(destination,'package-lock.json'))), require('../dependencies/logrotate/package-lock.json'));
-        assert.equal(calls.at(-1)[1][1],'ci');
-        assert.ok(calls.at(-1)[1].includes('--ignore-scripts'));
-        assert.equal(calls.at(-1)[0],process.execPath);
-        assert.equal(calls.at(-1)[2].shell,false);
-        assert.equal(calls.at(-1)[2].windowsHide,true);
-      }
-      const priorConsole = process.env.BOTBRIDGE_SHOW_CONSOLE;
-      try {
-        for (const show of ['0','1']) {
-          process.env.BOTBRIDGE_SHOW_CONSOLE = show;
-          for (const [command,args] of [ ['npm.cmd',['version']], ['bun',['version']],
-            ['npm.cmd',['install','pm2-logrotate@3.0.1','--prefix',destination]] ]) {
-            scoped.spawn(command,args,{stdio:'inherit'});
-            assert.equal(calls.at(-1)[2].windowsHide,show !== '1');
-            assert.equal(calls.at(-1)[2].stdio,'inherit');
-          }
-        }
-      } finally {
-        if (priorConsole === undefined) delete process.env.BOTBRIDGE_SHOW_CONSOLE;
-        else process.env.BOTBRIDGE_SHOW_CONSOLE = priorConsole;
-      }
-      delete process.env.PM2_HOME;
-      assert.throws(()=>scoped.spawn('npm.cmd',['install','pm2-logrotate@3.0.1'],{}),/scoped PM2_HOME/);
-    } finally {
-      if (savedHome === undefined) delete process.env.PM2_HOME;
-      else process.env.PM2_HOME=savedHome;
-    }
   } finally {
     child.spawn = original;
     assert.equal(path.dirname(root),path.resolve(os.tmpdir()));
@@ -189,4 +141,120 @@ test('incompatible PM2 packages and paths fail before using any sockets', () => 
     assert.equal(path.dirname(root),path.resolve(os.tmpdir()));
     fs.rmSync(root,{recursive:true,force:true});
   }
+});
+
+function daemon() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'log-handoff-'));
+  const directory = path.join(root, 'pm2/lib/God');
+  fs.mkdirSync(directory, {recursive: true});
+  fs.writeFileSync(path.join(root, 'pm2/package.json'), JSON.stringify({name: 'pm2', version: '7.1.4'}));
+  fs.writeFileSync(path.join(directory, 'ActionMethods.js'),
+    'module.exports = God => {God.getMonitorData = (env, cb) => cb(null, "metrics");};');
+  fs.writeFileSync(path.join(directory, 'StdioLogger.js'), `module.exports = {
+    attach: (God, proc, env, stds) => ({write: (name, text) => stds[name].write(text)}),
+    onPipesClosed: (proc, cb) => proc.closed.push(cb)};`);
+  const God = {clusters_db: {}, getFormatedProcesses: () => []};
+  require(path.join(directory, 'ActionMethods.js'))(God);
+  const logger = require(path.join(directory, 'StdioLogger.js'));
+  assert.equal(require(path.join(directory, 'StdioLogger.js')), logger);
+  const file = path.join(root, 'app-out.log');
+  const open = () => new Promise(resolve => {
+    const stream = Object.assign(fs.createWriteStream(file, {flags: 'a'}), {_file: file});
+    stream.once('open', () => resolve(stream));
+  });
+  const start = (stds, environment = {}) => {
+    const proc = {closed: []};
+    God.clusters_db[Object.keys(God.clusters_db).length] = {
+      pm2_env: {exec_mode: 'fork_mode', pm_out_log_path: file, ...environment}};
+    return {proc, stds, log: logger.attach(God, proc, {}, stds)};
+  };
+  const rotate = (...requests) => new Promise((resolve, reject) => God.getMonitorData(
+    {botbridge_rotate_logs: requests}, (error, value) => error ? reject(error) : resolve(value.rotated)));
+  const end = stream => new Promise(resolve => stream.end(resolve));
+  return {root, file, open, start, rotate, end, read: name => fs.readFileSync(path.join(root, name), 'utf8'),
+    cleanup: () => fs.rmSync(root, {recursive: true, force: true})};
+}
+
+test('log handoff loses no line written before, during or after the swap', async () => {
+  const d = daemon();
+  try {
+    const app = d.start({out: await d.open(), err: 'NULL'});
+    const written = [];
+    const write = () => {written.push(`line ${written.length}\n`); app.log.write('out', written.at(-1));};
+    for (let count = 0; count < 50; count++) write();
+    const rename = fs.renameSync;
+    let pending;
+    try {
+      fs.renameSync = (...paths) => {write(); rename(...paths); write();};
+      pending = d.rotate({path: d.file, archive: 'app-out__1'});
+      for (let count = 0; count < 50; count++) write();
+      assert.deepEqual(await pending, [{path: d.file}]);
+    } finally {fs.renameSync = rename;}
+    write();
+    await d.end(app.stds.out);
+    assert.equal(d.read('app-out__1.log') + d.read('app-out.log'), written.join(''));
+    assert.ok(d.read('app-out__1.log') && d.read('app-out.log'));
+    assert.ok(!fs.existsSync(path.join(d.root, 'app-out__1.open.log')));
+  } finally {d.cleanup();}
+});
+
+test('log handoff waits for a stopping process and handles stopped and failed streams', async () => {
+  const d = daemon();
+  try {
+    const app = d.start({out: await d.open()});
+    app.log.write('out', 'last words\n');
+    app.proc.closed.forEach(done => done());
+    const pending = d.rotate({path: d.file, archive: 'app-out__1'});
+    assert.ok(fs.existsSync(path.join(d.root, 'app-out__1.open.log')));
+    app.stds.out.end();
+    assert.deepEqual(await pending, [{path: d.file}]);
+    assert.equal(d.read('app-out__1.log'), 'last words\n');
+    assert.deepEqual(await d.rotate({path: d.file, archive: 'app-out__2'}), [{path: d.file}]);
+    assert.equal(d.read('app-out.log'), '');
+    const failed = d.start({out: await d.open()});
+    await new Promise(resolve => failed.stds.out.once('close', resolve).once('error', () => {}).destroy(new Error('disk full')));
+    assert.deepEqual(await d.rotate({path: d.file, archive: 'app-out__3'}), [{path: d.file}]);
+    const reported = [], error = console.error;
+    try {
+      console.error = value => reported.push(value.message);
+      failed.stds.out.emit('error', new Error('synthetic'));
+    } finally {console.error = error;}
+    assert.deepEqual(reported, ['synthetic']);
+    await d.end(failed.stds.out);
+  } finally {d.cleanup();}
+});
+
+test('log handoff refuses unknown logs and unusable names, and restores the log on failure', async () => {
+  const d = daemon();
+  try {
+    const app = d.start({out: await d.open()});
+    d.start({}, {exec_mode: 'cluster_mode', pm_out_log_path: path.join(d.root, 'cluster.log')});
+    app.log.write('out', 'before\n');
+    await new Promise(resolve => app.stds.out.write('', resolve));
+    for (const name of ['pm2.log', 'cluster.log']) {
+      const other = path.join(d.root, name);
+      assert.deepEqual(await d.rotate({path: other, archive: 'x'}), [{path: other, unmanaged: true}]);
+    }
+    fs.writeFileSync(path.join(d.root, 'used.log'), '');
+    fs.writeFileSync(path.join(d.root, 'busy.open.log'), '');
+    for (const archive of ['used', 'busy', '../outside'])
+      assert.deepEqual(await d.rotate({path: d.file, archive}), [{path: d.file, error: 'Unusable archive name'}]);
+    const open = fs.openSync;
+    for (const allowed of [0, 1]) {
+      const second = allowed === 1 ? d.start({out: await d.open()}) : null;
+      let calls = 0;
+      try {
+        fs.openSync = (...args) => {
+          if (calls++ === allowed) throw Object.assign(new Error('denied'), {code: 'EMFILE'});
+          return open(...args);
+        };
+        assert.deepEqual(await d.rotate({path: d.file, archive: 'failed'}), [{path: d.file, error: 'EMFILE'}]);
+      } finally {fs.openSync = open;}
+      if (second) await d.end(second.stds.out);
+    }
+    app.log.write('out', 'after\n');
+    await d.end(app.stds.out);
+    assert.equal(d.read('app-out.log'), 'before\nafter\n');
+    assert.ok(!fs.existsSync(path.join(d.root, 'failed.open.log')));
+  } finally {d.cleanup();}
 });

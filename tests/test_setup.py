@@ -17,7 +17,6 @@ def module(name, relative):
 
 initialize = module("initialize", "initialize.py").initialize
 release = module("release_check", "scripts/check_release.py")
-logrotate = module("logrotate_fix", "scripts/fix_logrotate.py")
 
 
 class SetupTests(unittest.TestCase):
@@ -34,8 +33,11 @@ class SetupTests(unittest.TestCase):
             self.assertFalse(config["allow_work"])
             self.assertEqual(config["allowed_user_ids"], [201])
             self.assertEqual(config["enabled_bots"], [101, 102, 103])
-            scopes = json.loads((root / "log_management.config.json").read_text())["scopes"]
+            logs = json.loads((root / "log_management.config.json").read_text())
+            scopes = logs["scopes"]
             self.assertTrue(all(Path(item["directory"]).is_relative_to(root) for item in scopes))
+            self.assertEqual([item["rotate"] for item in scopes], [False, True, False, False])
+            self.assertEqual((logs["rotate_bytes"], logs["retain_archives"]), (8_388_608, 5))
             with self.assertRaises(FileExistsError):
                 initialize(201, 301, 101, 102, 103, root)
 
@@ -75,7 +77,6 @@ class SetupTests(unittest.TestCase):
             root = Path(temp)
             (root / "private_memory").mkdir()
             (root / "private_memory/note.md").write_text("private fixture")
-            # The control window's lock and interrupted-import record (local file copies).
             (root / ".botbridge-memory").mkdir()
             (root / ".botbridge-memory/control-import.json").write_text("{}")
             (root / "bad.txt").write_text("sk-ant-" + "x" * 32)
@@ -83,17 +84,3 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(count, 3)
             self.assertEqual(len(failures), 3)
             self.assertTrue(any(reason == "credential-like content" for _, reason in failures))
-
-    def test_logrotate_fix_verified_unchanged_and_version_checked(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / "package.json").write_text('{"version":"3.0.1"}')
-            source = "// upstream module\n" + logrotate.FIX + "\nvar TZ = conf.TZ;\n"
-            (root / "app.js").write_text(source)
-            logrotate.verify(root)
-            self.assertEqual(source, (root / "app.js").read_text())
-            self.assertEqual(["app.js", "package.json"], sorted(p.name for p in root.iterdir()))
-            for version in ("3.0.0", "99.0.0"):
-                (root / "package.json").write_text(f'{{"version":"{version}"}}')
-                with self.assertRaisesRegex(RuntimeError, "Unexpected logrotate version"):
-                    logrotate.verify(root)

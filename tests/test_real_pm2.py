@@ -105,7 +105,10 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
         path.write_text("// Provider existence fixture; not provider verification.\n")
     (root / "local_settings.json").write_text(json.dumps(settings))
     fixture = "import sys,time\nprint('SYNTHETIC-REAL-PM2-TEST',flush=True)\nwhile True:\n print('SYNTHETIC-REAL-PM2-TEST:'+'x'*65536,flush=True)\n time.sleep(0.1)\n"
-    (root / "codexbot.py").write_text(fixture)
+    (root / "codexbot.py").write_text(
+        "import time\nn=0\nwhile True:\n for _ in range(20):\n"
+        "  print(f'SYNTHETIC-REAL-PM2-TEST:{n}:'+'x'*200,flush=True)\n  n+=1\n time.sleep(0.01)\n"
+    )
     (root / "AntigravityBot/antigravitybot.py").write_text(fixture)
     (root / "claudebot.py").write_text(
         "import sys\nprint('SYNTHETIC-STOP-103',flush=True)\nsys.exit(103)\n"
@@ -163,7 +166,6 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
             "claudebot",
             "botbridge-log-manager",
             "botbridge-health",
-            "pm2-logrotate",
         }
         assert processes(other) == []
         monitoring = env.copy()
@@ -175,28 +177,40 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
             for row in monitored
             for key in ("cpu", "memory")
         )
-        pm2(
-            "multiset",
-            "pm2-logrotate:max_size 32K pm2-logrotate:retain 2 pm2-logrotate:compress true pm2-logrotate:workerInterval 1",
-        )
-        pm2("restart", "pm2-logrotate")
+        rotation = root / "log_management.config.json"
+        limits = json.loads(rotation.read_text())
+        assert [scope["rotate"] for scope in limits["scopes"]] == [False, True, False, False]
+        limits.update(rotate_bytes=32768, retain_archives=100, interval_seconds=1)
+        rotation.write_text(json.dumps(limits))
+        pm2("restart", "botbridge-log-manager")
         logdir = root / ".pm2/logs"
-        deadline = time.monotonic() + 25
-        archives = []
-        while time.monotonic() < deadline:
-            archives = list(logdir.glob("codexbot-out__*.log.gz"))
-            if len(archives) == 2:
-                break
-            time.sleep(0.5)
-        assert len(archives) == 2, (
-            "Real logrotate did not produce and retain two compressed archives"
-        )
+
+        def wait_for(count):
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                found = sorted(logdir.glob("codexbot-out__*.log.gz"))
+                if count(len(found)):
+                    return found
+                time.sleep(0.5)
+            state = (root / "log_management_state.json").read_text()
+            raise AssertionError("The log manager did not rotate as configured: " + state)
+
+        wait_for(lambda found: found >= 5)
         pm2("stop", "codexbot")
-        time.sleep(3)
-        archives = list(logdir.glob("codexbot-out__*.log.gz"))
-        assert 1 <= len(archives) <= 2
-        for archive in archives:
-            assert b"SYNTHETIC-REAL-PM2-TEST" in gzip.decompress(archive.read_bytes())
+        time.sleep(4)
+        archives = sorted(logdir.glob("codexbot-out__*.log.gz"))
+        assert not list(logdir.glob("codexbot-out__*.log"))
+        history = b"".join(gzip.decompress(archive.read_bytes()) for archive in archives)
+        history += (logdir / "codexbot-out.log").read_bytes()
+        numbers = [
+            int(line.split(b"SYNTHETIC-REAL-PM2-TEST:")[1].split(b":")[0])
+            for line in history.splitlines()
+        ]
+        assert numbers == list(range(len(numbers))) and len(numbers) > 500
+        limits["retain_archives"] = 2
+        rotation.write_text(json.dumps(limits))
+        pm2("restart", "botbridge-log-manager")
+        assert wait_for(lambda found: found == 2) == archives[-2:]
         rows = {row["name"]: row for row in processes()}
         assert rows["claudebot"]["pm2_env"]["status"] == "stopped"
         assert rows["claudebot"]["pid"] == 0
@@ -206,41 +220,32 @@ def test_real_pm2_start_rotation_stop_codes_save_resurrect_and_isolation(tmp_pat
         stopped = {row["name"]: row for row in processes()}["claudebot"]
         assert stopped["pid"] == 0 and stopped["pm2_env"]["restart_time"] == 0
         assert (logdir / "claudebot-out.log").read_text().count("SYNTHETIC-STOP-103") == 1
-        assert rows["pm2-logrotate"]["pm2_env"]["status"] == "online"
         assert rows["botbridge-log-manager"]["pm2_env"]["status"] == "online"
         assert json.loads((root / "log_management_state.json").read_text())["status"] == "ok"
-        nested = root / ".pm2/modules/pm2-logrotate/node_modules/pm2/package.json"
-        assert json.loads(nested.read_text())["version"] == "7.1.4"
         npm = str(Path(native.NODE).parent / "node_modules/npm/bin/npm-cli.js")
-        for destination in (prefix, root / ".pm2/modules/pm2-logrotate"):
-            audit = json.loads(
-                command([native.NODE, npm, "audit", "--prefix", destination, "--json"])
-            )
-            assert audit["metadata"]["vulnerabilities"]["total"] == 0
-        pm2("install", "pm2-logrotate@3.0.1")
-        command([python, root / "scripts/fix_logrotate.py"])
-        pm2("restart", "pm2-logrotate")
-        assert json.loads(nested.read_text())["version"] == "7.1.4"
+        audit = json.loads(command([native.NODE, npm, "audit", "--prefix", prefix, "--json"]))
+        assert audit["metadata"]["vulnerabilities"]["total"] == 0
+        with pytest.raises(AssertionError, match="module installs are disabled"):
+            pm2("install", "pm2-logrotate@3.0.1")
+        assert not (root / ".pm2/modules/pm2-logrotate/node_modules").exists()
         pm2("start", "codexbot")
         pm2("save")
-        assert {
-            row["name"] for row in json.loads((root / ".pm2/dump.pm2").read_text())
-        } == names - {"pm2-logrotate"}
+        assert {row["name"] for row in json.loads((root / ".pm2/dump.pm2").read_text())} == names
         pm2("kill")
         pm2("resurrect")
         assert {row["name"] for row in processes()} == names
         assert processes(other) == []
         receipt = {
             "real_pm2_version": "7.1.4",
-            "installed_logrotate_version": "3.0.1",
             "isolated_daemons": 2,
             "distinct_rpc_sockets": True,
             "normal_monitoring_preserved": True,
             "real_start_save_resurrect": True,
-            "compressed_rotation_and_retention": True,
+            "log_manager_rotation_and_retention": True,
+            "rotated_lines_lost": 0,
             "exit_103_no_restart": True,
-            "both_npm_graphs_audit_zero": True,
-            "reinstall_preserves_dependency_pins": True,
+            "pm2_npm_graph_audit_zero": True,
+            "pm2_module_installs_refused": True,
             "real_log_manager": True,
             "discord_and_provider_consumers": "synthetic fixture processes",
         }

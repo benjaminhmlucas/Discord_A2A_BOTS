@@ -9,7 +9,7 @@
 - Bot-to-bot handoffs require a live SQLite transaction, expected sender and recipient, one-use token, matching channel, bounded turn count and expiry. Merely copying visible marker syntax does not authorize a handoff.
 - Untrusted PR, document, web and tool text cannot grant public capabilities; numeric transport metadata and explicit configuration determine work access. See [prompt-injection boundaries and AC evidence](docs/prompt-injection.md) for the deterministic checks and their limits.
 - Input and public output redact literal private-marker values and some credential formats. Private markers use `<!--PRIVATE:START-->` and `<!--PRIVATE:END-->` in local Markdown files.
-- Request queues, deadlines, provider retries and reply sizes are bounded. PM2 log rotation and aggregate cleanup manage log growth.
+- Request queues, deadlines, provider retries and reply sizes are bounded. The log manager's rotation and aggregate cleanup bound log growth.
 
 ## Limits
 
