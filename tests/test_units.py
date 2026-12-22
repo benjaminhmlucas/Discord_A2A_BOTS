@@ -187,17 +187,17 @@ def test_state_invalid_transitions_claims_and_root_lookup(tmp_path):
     assert database.root_message(sid) == 1
     for identity, target in ((A, C), (C, C), (C, 999)):
         with pytest.raises(RuntimeError):
-            database.advance(sid, identity, target)
+            database.prepare(sid, identity, target)
     with pytest.raises(RuntimeError):
-        database.advance("absent", C, A)
+        database.prepare("absent", C, A)
     assert database.claim(message, C) is None
-    marker = database.advance(sid, C, A)
+    marker = database.prepare(sid, C, A)
     bot_message = Message(2, marker, message.channel, Author(C, True))
     assert database.claim(bot_message, 103) is None
     bot_message.author = Author(103, True)
     assert database.claim(bot_message, A) is None
     bot_message.content = marker.replace(":2]", ":99]")
     assert database.claim(bot_message, A) is None
-    database.fail(sid)
+    database.fail(sid, C, 3)
     with pytest.raises(RuntimeError):
-        database.advance(sid, C, A)
+        database.prepare(sid, C, A)
