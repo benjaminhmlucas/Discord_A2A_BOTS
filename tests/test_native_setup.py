@@ -162,8 +162,8 @@ def test_fresh_install_and_start_success_and_failure_propagation(tmp_path):
     assert records[:-1] == [["uninstall", "pm2-logrotate"]]
     assert records[-1][0] == "start"
     upgraded = json.loads(settings.read_text())
-    assert (upgraded["rotate_bytes"], upgraded["retain_archives"]) == (10_485_760, 5)
-    assert [scope["rotate"] for scope in upgraded["scopes"]] == [True, True, False, False]
+    assert (upgraded["rotate_bytes"], upgraded["retain_archives"]) == (8_388_608, 5)
+    assert [scope["rotate"] for scope in upgraded["scopes"]] == [False, True, False, False]
     (retired / "package.json").unlink()
     assert records[-1][1] == str(root / "ecosystem.config.js")
     assert not list((root / "runtime_state").glob("health_*.json"))

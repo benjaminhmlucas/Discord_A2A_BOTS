@@ -28,6 +28,8 @@ AntigravityBot/              Gemini-backed identity launcher
 bridge_*.py                  Routing, providers, privacy, state and health checks
 botbridge_*.py               Shared identity configuration and bounded logging
 log_manager.py              Combined log retention manager
+log_config.py               Log settings validation and upgrade
+log_handoff.py              Hands PM2 log rotation to the PM2 daemon
 preflight.py                 Local readiness check, without Discord posts
 control_gui.py / ui/         Optional loopback control window (bridge_control_*.py)
 scripts/                     Setup, startup and publication checks
@@ -87,7 +89,7 @@ npm ci --prefix tools/pm2
 npm audit --prefix tools/pm2
 ```
 
-Run `scripts/start.ps1`. Startup invokes Node directly with the configured local PM2 entry, uses a dedicated `.pm2` directory inside this checkout, and starts the configured processes. The BotBridge log manager rotates PM2's logs, so no PM2 module is installed. On an older installation, startup first adds the rotation settings to `log_management.config.json` and uninstalls the retired pm2-logrotate module. It does not register a login startup task or save the process list automatically. PM2 7.1.4 watches files with its own patched copy of Chokidar 3.6.0, which the dependency overrides and audits don't cover, so file watching is left off: bot services use `watch: false`.
+Run `scripts/start.ps1`. Startup invokes Node directly with the configured local PM2 entry, uses a dedicated `.pm2` directory inside this checkout, and starts the configured processes. The BotBridge log manager rotates PM2's logs, so no PM2 module is installed. On an older installation, startup first adds any missing rotation settings to `log_management.config.json`, sized from your existing `max_active_file_bytes` and leaving values you set alone. It checks the result before writing it, and only then uninstalls the retired pm2-logrotate module; invalid settings stop startup with nothing changed. A PM2 daemon started by an older version can't hand logs over, so when upgrading run `scripts/pm2.ps1 kill` before `scripts/start.ps1`. It does not register a login startup task or save the process list automatically. PM2 7.1.4 watches files with its own patched copy of Chokidar 3.6.0, which the dependency overrides and audits don't cover, so file watching is left off: bot services use `watch: false`.
 
 7. Inspect `.pm2/logs/` and `runtime_state/setup_health.json`. After all enabled identities are connected and healthy, save the list in the same PowerShell session:
 

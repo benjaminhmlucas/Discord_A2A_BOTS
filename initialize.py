@@ -2,28 +2,13 @@ import argparse
 import json
 from pathlib import Path
 
+from log_config import rotation_defaults
+
 ROOT = Path(__file__).resolve().parent
 DESCRIPTION = (
     "Create local settings with user-supplied IDs, without starting bots or storing secrets."
 )
-ROTATION = {"rotate_bytes": 10_485_760, "retain_archives": 5}
-
-
-def rotated(root):
-    return {str(root / ".pm2"), str(root / ".pm2/logs")}
-
-
-def upgrade_log_config(root=ROOT):
-    root = Path(root).resolve()
-    path = root / "log_management.config.json"
-    config = json.loads(path.read_text(encoding="utf-8"))
-    if all(key in config for key in ROTATION):
-        return False
-    config.update({key: config.get(key, value) for key, value in ROTATION.items()})
-    for scope in config["scopes"]:
-        scope["rotate"] = str(Path(scope["directory"]).resolve()) in rotated(root)
-    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    return True
+MAX_ACTIVE_FILE_BYTES = 10_485_760
 
 
 def initialize(owner_id, channel_id, codex_id, antigravity_id, claude_id, root=ROOT):
@@ -57,17 +42,17 @@ def initialize(owner_id, channel_id, codex_id, antigravity_id, claude_id, root=R
         "aggregate_limit_bytes": 1_000_000_000,
         "cleanup_trigger_bytes": 900_000_000,
         "cleanup_target_bytes": 750_000_000,
-        "max_active_file_bytes": 10_485_760,
+        "max_active_file_bytes": MAX_ACTIVE_FILE_BYTES,
         "active_tail_bytes": 5_242_880,
         "archive_max_age_days": 14,
         "interval_seconds": 5,
-        **ROTATION,
+        **rotation_defaults(MAX_ACTIVE_FILE_BYTES),
         "state_file": str(root / "log_management_state.json"),
         "scopes": [
             {
                 "directory": str(path),
                 "include_transcripts": path == root,
-                "rotate": str(path) in rotated(root),
+                "rotate": path == root / ".pm2/logs",
             }
             for path in paths
         ],

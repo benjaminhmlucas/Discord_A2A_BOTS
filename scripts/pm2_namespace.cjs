@@ -7,6 +7,73 @@ function validate(root) {
   if (metadata.name !== 'pm2' || metadata.version !== '7.1.4')
     throw new Error('Unsupported PM2 package; this namespace adapter requires pm2@7.1.4');
 }
+const activeLogs = new Set();
+const endingLogs = new Set();
+const isStream = value => typeof value?.end === 'function';
+const logKey = file => path.resolve(file).toLowerCase();
+
+function trackLogs(logger) {
+  if (logger.botbridgeTracked) return;
+  logger.botbridgeTracked = true;
+  const attach = logger.attach;
+  logger.attach = function (God, proc, environment, stds) {
+    activeLogs.add(stds);
+    logger.onPipesClosed(proc, () => {
+      activeLogs.delete(stds);
+      for (const stream of Object.values(stds).filter(isStream)) {
+        endingLogs.add(stream);
+        stream.once('close', () => endingLogs.delete(stream));
+      }
+    });
+    return attach.apply(this, arguments);
+  };
+}
+
+function released(stream) {
+  return stream.closed ? Promise.resolve() : new Promise(resolve => stream.once('close', resolve));
+}
+
+async function rotateLog(God, {path: file, archive}) {
+  const key = logKey(file);
+  const managed = Object.values(God.clusters_db).some(({pm2_env: env}) => env.exec_mode === 'fork_mode' &&
+    [env.pm_out_log_path, env.pm_err_log_path, env.pm_log_path].some(
+      candidate => typeof candidate === 'string' && logKey(candidate) === key));
+  if (!managed) return {path: file, unmanaged: true};
+  const opened = path.join(path.dirname(file), archive + '.open.log');
+  const closed = path.join(path.dirname(file), archive + '.log');
+  if (path.basename(archive) !== archive || fs.existsSync(opened) || fs.existsSync(closed))
+    throw new Error('Unusable archive name');
+  const matches = stream => isStream(stream) && logKey(stream._file) === key;
+  const holders = [...activeLogs].flatMap(stds =>
+    Object.keys(stds).filter(name => matches(stds[name])).map(name => ({stds, name, prior: stds[name]})));
+  const draining = [...endingLogs].filter(matches);
+  fs.renameSync(file, opened);
+  const descriptors = [];
+  try {
+    fs.closeSync(fs.openSync(file, 'a'));
+    for (const _ of holders) descriptors.push(fs.openSync(file, 'a'));
+  } catch (error) {
+    descriptors.forEach(descriptor => fs.closeSync(descriptor));
+    fs.renameSync(opened, file);
+    throw error;
+  }
+  holders.forEach(({stds, name, prior}, index) => {
+    const next = fs.createWriteStream(file, {fd: descriptors[index]});
+    next._file = prior._file;
+    next.on('error', error => console.error(error));
+    stds[name] = next;
+    prior.end();
+  });
+  await Promise.all([...holders.map(holder => holder.prior), ...draining].map(released));
+  fs.renameSync(opened, closed);
+  return {path: file};
+}
+
+function rotateLogs(God, requests) {
+  return Promise.all(requests.map(request => rotateLog(God, request).catch(error => ({
+    path: request.path, error: error.code || error.message}))));
+}
+
 const load = Module._load;
 Module._load = function (request, parent, isMain) {
   const value = load.apply(this, arguments);
@@ -32,6 +99,12 @@ Module._load = function (request, parent, isMain) {
     }
     return value;
   }
+  if (path.basename(file) === 'StdioLogger.js' && path.basename(path.dirname(file)) === 'God' &&
+      path.basename(path.resolve(path.dirname(file), '../..')) === 'pm2') {
+    validate(path.resolve(path.dirname(file), '../..'));
+    trackLogs(value);
+    return value;
+  }
   if (path.basename(file) === 'ActionMethods.js' && path.basename(path.dirname(file)) === 'God' &&
       path.basename(path.resolve(path.dirname(file), '../..')) === 'pm2') {
     validate(path.resolve(path.dirname(file), '../..'));
@@ -39,6 +112,10 @@ Module._load = function (request, parent, isMain) {
       value(God);
       const monitor = God.getMonitorData;
       God.getMonitorData = function (env, callback) {
+        if (Array.isArray(env?.botbridge_rotate_logs)) {
+          rotateLogs(God, env.botbridge_rotate_logs).then(rotated => callback(null, {rotated}));
+          return;
+        }
         if (env?.botbridge_metadata_only === true) return callback(null, God.getFormatedProcesses());
         return monitor(env, callback);
       };

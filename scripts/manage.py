@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 creation_flags = importlib.import_module("scripts.console_windows").creation_flags
-upgrade_log_config = importlib.import_module("initialize").upgrade_log_config
+upgrade_log_config = importlib.import_module("log_config").upgrade
 
 PM2_SWITCHES = set(
     """
@@ -58,6 +58,11 @@ def pm2_command(arguments):
         else:
             return None
     return None
+
+
+def node_path(root, settings):
+    node = Path(shutil.which(settings["node_executable"]) or settings["node_executable"])
+    return node if node.is_absolute() else Path(root) / node
 
 
 def stop_command(proc):
@@ -129,8 +134,7 @@ def manage(action, root=ROOT, pm2_args=(), console=None):
     if action == "start":
         run([python, root / "preflight.py"], root, env)
     settings = json.loads((root / "local_settings.json").read_text(encoding="utf-8"))
-    node = Path(shutil.which(settings["node_executable"]) or settings["node_executable"])
-    node = node if node.is_absolute() else root / node
+    node = node_path(root, settings)
     entry = Path(settings["pm2_cli"])
     entry = entry if entry.is_absolute() else root / entry
     if not Path(node).is_file() or not entry.is_file():

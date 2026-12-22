@@ -1,4 +1,3 @@
-// External supervisor: restore missing services, never restart stopped/fatal services.
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -29,8 +28,6 @@ function validateDump(root, apps) {
     if (row.BOTBRIDGE_SHOW_CONSOLE !== app.env.BOTBRIDGE_SHOW_CONSOLE ||
         row.env?.BOTBRIDGE_SHOW_CONSOLE !== app.env.BOTBRIDGE_SHOW_CONSOLE)
       throw new Error('Saved console environment does not match ecosystem');
-    // PM2 serializes a string of arguments as an array. These ecosystem arguments
-    // deliberately contain no shell quoting; compare tokens and preserve their order.
     const args = value => Array.isArray(value) ? value : String(value).split(/\s+/);
     if (JSON.stringify(args(row.args)) !== JSON.stringify(args(app.args)) ||
         row.exec_interpreter !== app.interpreter)
@@ -46,7 +43,6 @@ async function recover(root, apps, pm2) {
   if (fs.existsSync(path.join(root, '.pm2', 'recovery.disabled')))
     return {status: 'paused', recovered: false};
   const alive = await call(done => pm2.Client.pingDaemon(value => done(null, value)));
-  // Validate before connect(), which can start a new daemon as a side effect.
   if (!alive) validateDump(root, apps);
   await call(done => pm2.connect(done));
   try {
@@ -67,8 +63,6 @@ async function recover(root, apps, pm2) {
   }
 }
 
-// Read-only operator view: never starts a daemon and returns identities/status only,
-// not the process environment PM2 keeps for each service.
 async function status(pm2, apps) {
   const alive = await call(done => pm2.Client.pingDaemon(value => done(null, value)));
   if (!alive) return {daemon: false, services: []};
@@ -78,6 +72,20 @@ async function status(pm2, apps) {
     return {daemon: true, services: rows.filter(row => apps.some(app => app.name === row.name)).map(row => ({
       name: row.name, pid: row.pid, status: row.pm2_env.status,
       restarts: row.pm2_env.restart_time, uptime: row.pm2_env.pm_uptime}))};
+  } finally {
+    pm2.disconnect();
+  }
+}
+
+async function rotateLogs(pm2, requests) {
+  const alive = await call(done => pm2.Client.pingDaemon(value => done(null, value)));
+  if (!alive) return {error: 'The PM2 daemon is not running'};
+  await call(done => pm2.connect(done));
+  try {
+    const reply = await call(done => pm2.Client.executeRemote('getMonitorData',
+      {botbridge_metadata_only: true, botbridge_rotate_logs: requests}, done));
+    return Array.isArray(reply?.rotated) ? {rotated: reply.rotated}
+      : {error: 'The running PM2 daemon predates log handoff; kill it and start again'};
   } finally {
     pm2.disconnect();
   }
@@ -101,9 +109,7 @@ function record(root, report) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     }
   }
-  // Bounded local journal, independent of the possibly dead aggregate manager.
   const log = path.join(home, 'recovery.log');
-  // Inspect and update the same open file even if its pathname changes concurrently.
   const descriptor = fs.openSync(log, fs.constants.O_CREAT | fs.constants.O_RDWR);
   try {
     let size = fs.fstatSync(descriptor).size;
@@ -126,9 +132,7 @@ async function main(root, pm2, apps) {
     report = {status: 'error', recovered: false, error: error.message};
   }
   record(root, report);
-  // A missing daemon can be restored; a stopped/fatal service needs operator repair.
-  // Surface degradation to Task Scheduler without restarting an intentionally stopped bot.
   return ['error', 'degraded'].includes(report.status) ? 1 : 0;
 }
 
-module.exports = {call, validateDump, recover, status, record, main};
+module.exports = {call, validateDump, recover, status, rotateLogs, record, main};

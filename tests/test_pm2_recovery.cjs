@@ -285,3 +285,49 @@ test('CLI status mode prints the snapshot without recording recovery state', asy
     assert.deepEqual(written, failure ? [] : ['{"daemon":false,"services":[]}']);
   }
 });
+
+test('log handoff needs a live, current daemon and always disconnects', async () => {
+  const f = fixture();
+  const requests = [{path: 'a.log', archive: 'a__1'}];
+  try {
+    f.pm2.Client.pingDaemon = cb => cb(false);
+    assert.deepEqual(await recovery.rotateLogs(f.pm2, requests), {error: 'The PM2 daemon is not running'});
+    assert.equal(f.counts.connect, 0);
+    f.pm2.Client.pingDaemon = cb => cb(true);
+    let reply = [];
+    f.pm2.Client.executeRemote = (method, options, cb) => {
+      assert.equal(method, 'getMonitorData');
+      assert.deepEqual(options, {botbridge_metadata_only: true, botbridge_rotate_logs: requests});
+      cb(null, reply);
+    };
+    assert.match((await recovery.rotateLogs(f.pm2, requests)).error, /predates log handoff/);
+    reply = {rotated: [{path: 'a.log'}]};
+    assert.deepEqual(await recovery.rotateLogs(f.pm2, requests), reply);
+    assert.equal(f.counts.disconnect, 2);
+  } finally {f.cleanup();}
+});
+
+test('CLI rotation mode passes the requests through and prints the report', async () => {
+  const entry = path.resolve(__dirname, '../scripts/recover_pm2.cjs');
+  const exits = [], written = [], requests = [{path: 'a.log', archive: 'a__1'}];
+  const context = {__dirname: path.dirname(entry), JSON,
+    process: {env: {PATH: 'synthetic-path'}, execPath: 'node.exe',
+      argv: ['node.exe', entry, '--rotate-logs', JSON.stringify(requests)], exit: value => exits.push(value),
+      stdout: {write: (text, done) => {written.push(text); done();}}},
+    require: name => {
+      if (name === 'node:path') return path;
+      if (name === './pm2_recovery.cjs') return {rotateLogs: (pm2, received) => {
+        assert.equal(pm2, 'synthetic-pm2'); assert.deepEqual(received, requests);
+        return Promise.resolve({rotated: []});
+      }};
+      if (name.endsWith('ecosystem.config.js')) return {apps: ['app']};
+      if (name.endsWith(path.join('node_modules', 'pm2'))) return 'synthetic-pm2';
+      assert.equal(name, './pm2_namespace.cjs');
+    },
+    setTimeout: () => 17, clearTimeout: id => assert.equal(id, 17)};
+  new vm.Script(fs.readFileSync(entry, 'utf8'), {filename: entry}).runInNewContext(context);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(exits, [0]);
+  assert.deepEqual(written, ['{"rotated":[]}']);
+});

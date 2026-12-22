@@ -262,7 +262,7 @@ def test_main_once_exit_contract(tmp_path, error):
 def test_manager_loop_change_only_errors_and_recovery(tmp_path):
     clock, calls = [0], [0]
 
-    def enforce(_):
+    def enforce(_, handoff):
         n = calls[0]
         calls[0] += 1
         clock[0] = [0, 1, 2, 3, 4, 70, 140, 141][n]
@@ -303,25 +303,56 @@ def archives(root, stem="pm2-out"):
     return sorted(root.glob(stem + "__*.log.gz"))
 
 
-def test_rotation_compresses_empties_in_place_and_keeps_the_newest(tmp_path):
+def release(requests):
+    for request in requests:
+        path = Path(request["path"])
+        path.rename(path.with_name(request["archive"] + ".log"))
+        path.touch()
+    return {request["path"]: None for request in requests}
+
+
+def actions(state, name):
+    return [action for action in state["actions"] if action["action"] == name]
+
+
+def test_rotation_compresses_released_logs_and_keeps_the_newest(tmp_path):
     data = rotating(tmp_path)
     active = tmp_path / "pm2-out.log"
     kept = log(tmp_path, "small.log", 50)
-    legacy = log(tmp_path, "pm2-out__2020-01-01_00-00-00.log", 300)
     for second, marker in enumerate((b"first", b"second", b"third")):
         active.write_bytes(marker + b"\n" * 200)
+        os.utime(active, (1_700_000_000 + second * 60,) * 2)
         with patch.object(manager.time, "time", return_value=1_700_000_000 + second * 60):
-            state = manager.enforce(data)
+            state = manager.enforce(data, release)
         assert state["status"] == "ok"
         assert active.read_bytes() == b""
-        rotations = [a for a in state["actions"] if a["action"] == "rotate"]
-        assert [(a["path"], a["bytes"]) for a in rotations] == [(str(active), 200 + len(marker))]
-        for index, archive in enumerate(archives(tmp_path)):
-            os.utime(archive, (1_700_000_000 + index * 60,) * 2)
+        assert [(a["path"], a["bytes"]) for a in actions(state, "rotate")] == [
+            (str(active), 200 + len(marker))
+        ]
+        assert len(actions(state, "compress_archive")) == 1
     contents = [gzip.decompress(path.read_bytes()) for path in archives(tmp_path)]
     assert [body.split(b"\n")[0] for body in contents] == [b"second", b"third"]
-    assert state["actions"][-1]["action"] == "retain_archives"
-    assert kept.stat().st_size == 50 and legacy.stat().st_size == 300
+    assert len(actions(state, "retain_archives")) == 1
+    assert kept.stat().st_size == 50
+    assert not list(tmp_path.glob("*__*.log"))
+
+
+def test_rotation_never_rewrites_the_file_pm2_is_writing(tmp_path):
+    data = rotating(tmp_path)
+    active = log(tmp_path, "pm2-out.log", 300)
+
+    def releasing(requests):
+        outcomes = release(requests)
+        with active.open("ab") as writer:
+            writer.write(b"written during the handoff\n")
+        return outcomes
+
+    with patch.object(manager, "trim_tail") as trim:
+        state = manager.enforce(data, releasing)
+    trim.assert_not_called()
+    assert state["status"] == "ok"
+    assert active.read_bytes() == b"written during the handoff\n"
+    assert gzip.decompress(archives(tmp_path)[0].read_bytes()) == b"x\n" * 150
 
 
 def test_rotation_in_the_same_second_gets_a_distinct_archive(tmp_path):
@@ -331,101 +362,74 @@ def test_rotation_in_the_same_second_gets_a_distinct_archive(tmp_path):
     for _ in range(3):
         active.write_bytes(b"x\n" * 150)
         with patch.object(manager.time, "time", return_value=1_700_000_000):
-            manager.enforce(data)
+            manager.enforce(data, release)
     names = [path.name for path in archives(tmp_path)]
     assert len(names) == 3
     assert sum(name.endswith(("-1.log.gz", "-2.log.gz")) for name in names) == 2
 
 
-def test_rotation_keeps_lines_written_while_compressing(tmp_path):
+@pytest.mark.parametrize(
+    "size,remaining,discarded", [(300, 300, []), (700, 98, [602])], ids=["below", "above"]
+)
+def test_a_failed_handoff_still_bounds_the_log_and_reports_discards(
+    tmp_path, size, remaining, discarded
+):
     data = rotating(tmp_path)
-    active = log(tmp_path, "pm2-out.log", 300)
-    original = gzip.open
+    active = log(tmp_path, "pm2-out.log", size)
+    state = manager.enforce(data)
+    assert state["status"] == "error"
+    assert state["errors"] == [
+        {"path": str(active), "error": "HandoffError", "detail": "No PM2 log handoff"}
+    ]
+    assert active.stat().st_size == remaining
+    trims = actions(state, "trim_oversize")
+    assert [(trim["removed_bytes"], trim["reason"]) for trim in trims] == [
+        (count, "rotation_failed") for count in discarded
+    ]
 
-    def opening(*args, **kwargs):
-        stream = original(*args, **kwargs)
-        write = stream.write
 
-        def writing(chunk):
-            with active.open("ab") as appender:
-                appender.write(b"late line\n")
-            return write(chunk)
-
-        stream.write = writing
-        return stream
-
-    with patch.object(manager.gzip, "open", side_effect=opening):
-        state = manager.enforce(data)
+def test_logs_pm2_does_not_manage_are_only_bounded(tmp_path):
+    data = rotating(tmp_path)
+    small, large = log(tmp_path, "old-app.log", 250), log(tmp_path, "older-app.log", 500)
+    state = manager.enforce(
+        data, lambda requests: {request["path"]: "unmanaged" for request in requests}
+    )
     assert state["status"] == "ok"
-    assert active.read_bytes() == b"late line\n"
+    assert small.stat().st_size == 250 and large.stat().st_size == 98
+    assert [trim["reason"] for trim in actions(state, "trim_oversize")] == ["size_limit"]
+
+
+def test_a_failed_compression_keeps_the_released_log_for_the_next_pass(tmp_path):
+    data = rotating(tmp_path)
+    log(tmp_path, "pm2-out.log", 300)
+    with patch.object(manager.shutil, "copyfileobj", side_effect=OSError("disk full")):
+        state = manager.enforce(data, release)
+    assert [error["error"] for error in state["errors"]] == ["OSError"]
+    pending = list(tmp_path.glob("pm2-out__*"))
+    assert [path.suffix for path in pending] == [".log"] and pending[0].stat().st_size == 300
+    state = manager.enforce(data, release)
+    assert state["status"] == "ok" and not pending[0].exists()
     assert gzip.decompress(archives(tmp_path)[0].read_bytes()) == b"x\n" * 150
 
 
-def test_rotation_of_a_file_that_shrinks_during_the_copy(tmp_path):
+def test_retention_skips_unrelated_open_and_vanished_archives(tmp_path):
     data = rotating(tmp_path)
-    active = log(tmp_path, "pm2-out.log", 40_000)
-    original = gzip.open
+    stem = "pm2-out__2020-01-01_00-00-0"
+    unrelated = log(tmp_path, "pm2-out__notes.log.gz", 10)
+    other = log(tmp_path, "other__2020-01-01_00-00-00.log.gz", 10)
+    writing = log(tmp_path, f"{stem}9.open.log", 10)
+    real = [log(tmp_path, f"{stem}{n}.log.gz", 10) for n in range(3)]
+    for index, path in enumerate([*real, writing]):
+        os.utime(path, (time.time() - 100 + index,) * 2)
+    original = manager._checked_path
 
-    def opening(*args, **kwargs):
-        stream = original(*args, **kwargs)
-        write = stream.write
+    def checked(item):
+        if item["path"] == str(real[0]):
+            raise FileNotFoundError()
+        return original(item)
 
-        def writing(chunk):
-            with active.open("r+b") as shrinking:
-                shrinking.truncate(0)
-            return write(chunk)
-
-        stream.write = writing
-        return stream
-
-    with (
-        patch.object(manager, "CHUNK", 100),
-        patch.object(manager.gzip, "open", side_effect=opening),
-    ):
+    with patch.object(manager, "_checked_path", side_effect=checked):
         state = manager.enforce(data)
     assert state["status"] == "ok"
-    assert active.read_bytes() == b""
-    copied = gzip.decompress(archives(tmp_path)[0].read_bytes())
-    assert 0 < len(copied) < 40_000 and copied == b"x\n" * (len(copied) // 2)
-
-
-def test_a_failed_rotation_leaves_the_log_and_no_partial_archive(tmp_path):
-    data = rotating(tmp_path)
-    active = log(tmp_path, "pm2-out.log", 300)
-    with patch.object(manager.gzip, "open", side_effect=OSError("synthetic failure")):
-        state = manager.enforce(data)
-    assert state["errors"][0]["error"] == "OSError"
-    assert active.stat().st_size == 300
-    assert archives(tmp_path) == []
-    broken = MagicMock()
-    broken.__enter__.return_value.write.side_effect = OSError("disk full")
-    created = []
-
-    def opening(target, mode):
-        created.append(Path(target))
-        Path(target).write_bytes(b"partial")
-        return broken
-
-    with patch.object(manager.gzip, "open", side_effect=opening):
-        state = manager.enforce(data)
-    assert state["errors"][0]["error"] == "OSError"
-    assert not created[0].exists() and active.stat().st_size == 300
-
-
-def test_retention_ignores_unrelated_missing_and_irregular_entries(tmp_path):
-    stem = "pm2-out__2020-01-01_00-00-0"
-    (tmp_path / f"{stem}9.log.gz").mkdir()
-    log(tmp_path, "other__2020-01-01_00-00-00.log.gz", 10)
-    log(tmp_path, "pm2-out__notes.log.gz", 10)
-    active = log(tmp_path, "pm2-out.log", 10)
-    real = [log(tmp_path, f"{stem}{n}.log.gz", 10) for n in range(3)]
-    missing, reparse = MagicMock(), MagicMock()
-    missing.name, reparse.name = f"{stem}7.log.gz", f"{stem}8.log.gz"
-    missing.lstat.side_effect = FileNotFoundError()
-    reparse.lstat.return_value = SimpleNamespace(
-        st_mode=stat.S_IFREG, st_file_attributes=0x400, st_mtime=0
-    )
-    entries = list(tmp_path.iterdir()) + [missing, reparse]
-    with patch.object(Path, "iterdir", return_value=entries):
-        found = manager.archives_of(active)
-    assert sorted(found) == sorted(real)
+    assert writing.exists() and unrelated.exists() and other.exists()
+    assert [path.exists() for path in real] == [True, False, True]

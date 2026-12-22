@@ -12,7 +12,7 @@ Run `initialize.py` with your own IDs. It refuses to overwrite existing local se
 | `public_context.md` | Locally approved public provider context | No |
 | `.env.example` | Credential variable names with blank values | Yes |
 | `.env` and authentication stores | Actual credentials | No |
-| `log_management.config.json` | Resolved local log scopes, rotation size (`rotate_bytes`), archives kept per log (`retain_archives`) and retention thresholds. Scopes marked `rotate` are PM2's folders. | No |
+| `log_management.config.json` | Resolved local log scopes, rotation size (`rotate_bytes`), archives kept per log (`retain_archives`) and retention thresholds. `rotate` marks the folder whose PM2 application logs are rotated; other scopes are only cut to size. `rotate_bytes` can't exceed `max_active_file_bytes`. | No |
 | `.pm2/`, `runtime_state/`, `private_memory/` | Process state, transactions, local context and logs | No |
 
 `bot_ids` maps `codex`, `antigravity` and `claude` to distinct Discord application/user IDs. `enabled_bots` defines participation order as a subset of those IDs. Restart bots after changing identities or roster. Initialization enables all three; tokens must belong to the corresponding identities.

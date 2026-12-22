@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import log_config
 import pytest
 from test_setup import module, release
 
@@ -25,7 +26,15 @@ def installation(root, absolute=False):
     }
     (root / "local_settings.json").write_text(json.dumps(settings))
     scopes = [root / ".pm2", root / ".pm2/logs", root]
-    legacy = {"scopes": [{"directory": str(path), "include_transcripts": False} for path in scopes]}
+    legacy = {
+        "aggregate_limit_bytes": 1_000_000_000,
+        "cleanup_trigger_bytes": 900_000_000,
+        "cleanup_target_bytes": 750_000_000,
+        "max_active_file_bytes": 10_485_760,
+        "active_tail_bytes": 5_242_880,
+        "interval_seconds": 5,
+        "scopes": [{"directory": str(path), "include_transcripts": False} for path in scopes],
+    }
     (root / "log_management.config.json").write_text(json.dumps(legacy))
 
 
@@ -190,23 +199,67 @@ def test_start_retires_pm2_logrotate_and_upgrades_rotation_settings(tmp_path):
     ]
     assert run.call_args_list[1].args[2]["BOTBRIDGE_PM2_METADATA_ONLY"] == "1"
     upgraded = json.loads((tmp_path / "log_management.config.json").read_text())
-    assert (upgraded["rotate_bytes"], upgraded["retain_archives"]) == (10_485_760, 5)
-    assert [scope["rotate"] for scope in upgraded["scopes"]] == [True, True, False]
+    assert (upgraded["rotate_bytes"], upgraded["retain_archives"]) == (8_388_608, 5)
+    assert [scope["rotate"] for scope in upgraded["scopes"]] == [False, True, False]
+
+
+def log_settings(root, **changes):
+    path = root / "log_management.config.json"
+    settings = json.loads(path.read_text())
+    settings.update(changes)
+    path.write_text(json.dumps(settings))
+    return path, settings
 
 
 def test_rotation_upgrade_keeps_existing_values_and_runs_once(tmp_path):
     installation(tmp_path)
-    path = tmp_path / "log_management.config.json"
-    legacy = json.loads(path.read_text())
-    legacy["retain_archives"] = 3
-    path.write_text(json.dumps(legacy))
+    path, settings = log_settings(tmp_path, retain_archives=3)
+    settings["scopes"][1]["rotate"] = False
+    settings["scopes"][2]["rotate"] = True
+    path.write_text(json.dumps(settings))
     assert manage.upgrade_log_config(tmp_path) is True
     upgraded = json.loads(path.read_text())
-    assert (upgraded["rotate_bytes"], upgraded["retain_archives"]) == (10_485_760, 3)
-    upgraded["scopes"][2]["rotate"] = True
-    path.write_text(json.dumps(upgraded))
+    assert (upgraded["rotate_bytes"], upgraded["retain_archives"]) == (8_388_608, 3)
+    assert [scope["rotate"] for scope in upgraded["scopes"]] == [False, False, True]
     assert manage.upgrade_log_config(tmp_path) is False
     assert json.loads(path.read_text()) == upgraded
+
+
+@pytest.mark.parametrize("maximum,expected", [(5_242_880, 4_194_304), (1, 1)])
+def test_rotation_upgrade_derives_the_size_from_the_existing_maximum(tmp_path, maximum, expected):
+    installation(tmp_path)
+    path, _ = log_settings(tmp_path, max_active_file_bytes=maximum, active_tail_bytes=1)
+    assert manage.upgrade_log_config(tmp_path) is True
+    assert log_config.load(path)["rotate_bytes"] == expected
+
+
+def test_rotation_upgrade_adds_a_missing_pm2_log_scope(tmp_path):
+    installation(tmp_path)
+    path, settings = log_settings(tmp_path)
+    path, _ = log_settings(tmp_path, scopes=settings["scopes"][2:])
+    assert manage.upgrade_log_config(tmp_path) is True
+    assert json.loads(path.read_text())["scopes"][-1] == {
+        "directory": str(tmp_path / ".pm2/logs"),
+        "include_transcripts": False,
+        "rotate": True,
+    }
+
+
+def test_start_changes_nothing_when_the_upgraded_settings_are_invalid(tmp_path):
+    installation(tmp_path)
+    retired = tmp_path / ".pm2/modules/pm2-logrotate/node_modules/pm2-logrotate"
+    retired.mkdir(parents=True)
+    (retired / "package.json").write_text("{}")
+    path, _ = log_settings(tmp_path, max_active_file_bytes=5_242_880, rotate_bytes=10_485_760)
+    before = path.read_bytes()
+    with (
+        patch.object(manage, "run") as run,
+        patch.object(manage.shutil, "which", return_value=None),
+        pytest.raises(ValueError, match="Invalid rotation size"),
+    ):
+        manage.manage("start", tmp_path)
+    assert [call.args[0][-1] for call in run.call_args_list] == [tmp_path / "preflight.py"]
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize(

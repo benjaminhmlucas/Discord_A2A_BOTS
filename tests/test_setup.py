@@ -36,8 +36,8 @@ class SetupTests(unittest.TestCase):
             logs = json.loads((root / "log_management.config.json").read_text())
             scopes = logs["scopes"]
             self.assertTrue(all(Path(item["directory"]).is_relative_to(root) for item in scopes))
-            self.assertEqual([item["rotate"] for item in scopes], [True, True, False, False])
-            self.assertEqual((logs["rotate_bytes"], logs["retain_archives"]), (10_485_760, 5))
+            self.assertEqual([item["rotate"] for item in scopes], [False, True, False, False])
+            self.assertEqual((logs["rotate_bytes"], logs["retain_archives"]), (8_388_608, 5))
             with self.assertRaises(FileExistsError):
                 initialize(201, 301, 101, 102, 103, root)
 
