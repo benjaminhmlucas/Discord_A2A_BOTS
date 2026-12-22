@@ -240,8 +240,8 @@ test('log handoff refuses unknown logs and unusable names, and restores the log 
     for (const archive of ['used', 'busy', '../outside'])
       assert.deepEqual(await d.rotate({path: d.file, archive}), [{path: d.file, error: 'Unusable archive name'}]);
     const open = fs.openSync;
-    for (const allowed of [0, 1, 2]) {
-      const second = allowed === 2 ? d.start({out: await d.open()}) : null;
+    for (const allowed of [0, 1]) {
+      const second = allowed === 1 ? d.start({out: await d.open()}) : null;
       let calls = 0;
       try {
         fs.openSync = (...args) => {

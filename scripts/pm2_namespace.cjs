@@ -50,13 +50,13 @@ async function rotateLog(God, {path: file, archive}) {
   fs.renameSync(file, opened);
   const descriptors = [];
   try {
-    fs.closeSync(fs.openSync(file, 'a'));
-    for (const _ of holders) descriptors.push(fs.openSync(file, 'a'));
+    for (const _ of holders.length ? holders : [null]) descriptors.push(fs.openSync(file, 'a'));
   } catch (error) {
     descriptors.forEach(descriptor => fs.closeSync(descriptor));
     fs.renameSync(opened, file);
     throw error;
   }
+  if (!holders.length) fs.closeSync(descriptors[0]);
   holders.forEach(({stds, name, prior}, index) => {
     const next = fs.createWriteStream(file, {fd: descriptors[index]});
     next._file = prior._file;
