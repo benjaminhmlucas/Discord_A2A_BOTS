@@ -88,7 +88,7 @@ test('PM2 paths are distinct per home, including nested PM2 module copies', () =
   }
 });
 
-test('only PM2 module npm installation bypasses the shell', () => {
+test('PM2 module installs are refused before any process starts', () => {
   const Module = require('node:module');
   const child = require('child_process');
   const original = child.spawn;
@@ -101,59 +101,11 @@ test('only PM2 module npm installation bypasses the shell', () => {
   try {
     const parent = { filename: path.join(packageRoot, 'lib/API/Modules/NPM.js') };
     const scoped = Module._load('child_process', parent, false);
-    assert.equal(scoped.spawn('npm.cmd', ['install', '--prefix', 'synthetic space & path'], { shell: true }), 'synthetic-spawn');
-    assert.equal(calls[0][0], process.execPath);
-    assert.equal(path.basename(calls[0][1][0]), 'npm-cli.js');
-    assert.equal(calls[0][1].at(-1), 'synthetic space & path');
-    assert.equal(calls[0][2].shell, false);
-    assert.equal(calls[0][2].windowsHide, true);
-    scoped.spawn('bun', ['install'], { shell: false });
-    assert.equal(calls[1][0], 'bun');
-    assert.equal(calls[1][2].windowsHide, true);
+    for (const [command, args] of [ ['npm.cmd', ['install', 'pm2-logrotate@3.0.1', '--prefix', root]],
+      ['bun', ['install', 'any-module', '--cwd', root]], ['node', ['npm-cli.js', 'install', 'x']] ])
+      assert.throws(() => scoped.spawn(command, args, {}), /module installs are disabled/);
+    assert.deepEqual(calls, []);
     assert.equal(Module._load('child_process', null, false), child);
-    const savedHome = process.env.PM2_HOME;
-    process.env.PM2_HOME = root;
-    const destination = path.join(root, 'modules', 'pm2-logrotate');
-    fs.mkdirSync(destination, {recursive:true});
-    try {
-      for (const args of [ ['install','pm2-logrotate@3.0.1'],
-        ['install','pm2-logrotate@3.0.1','--prefix'],
-        ['install','pm2-logrotate@3.0.1','--prefix',root] ])
-        assert.throws(()=>scoped.spawn('npm.cmd',args,{}), /unexpected logrotate/);
-      for (const flag of ['--prefix','--cwd']) {
-        scoped.spawn(flag === '--cwd' ? 'bun' : 'npm.cmd',
-          ['install','pm2-logrotate@3.0.1',flag,destination],{shell:true});
-        const policy=JSON.parse(fs.readFileSync(path.join(destination,'package.json')));
-        assert.equal(policy.dependencies['pm2-logrotate'],'3.0.1');
-        assert.equal(policy.overrides.pm2,'7.1.4');
-        assert.deepEqual(JSON.parse(fs.readFileSync(path.join(destination,'package-lock.json'))), require('../dependencies/logrotate/package-lock.json'));
-        assert.equal(calls.at(-1)[1][1],'ci');
-        assert.ok(calls.at(-1)[1].includes('--ignore-scripts'));
-        assert.equal(calls.at(-1)[0],process.execPath);
-        assert.equal(calls.at(-1)[2].shell,false);
-        assert.equal(calls.at(-1)[2].windowsHide,true);
-      }
-      const priorConsole = process.env.BOTBRIDGE_SHOW_CONSOLE;
-      try {
-        for (const show of ['0','1']) {
-          process.env.BOTBRIDGE_SHOW_CONSOLE = show;
-          for (const [command,args] of [ ['npm.cmd',['version']], ['bun',['version']],
-            ['npm.cmd',['install','pm2-logrotate@3.0.1','--prefix',destination]] ]) {
-            scoped.spawn(command,args,{stdio:'inherit'});
-            assert.equal(calls.at(-1)[2].windowsHide,show !== '1');
-            assert.equal(calls.at(-1)[2].stdio,'inherit');
-          }
-        }
-      } finally {
-        if (priorConsole === undefined) delete process.env.BOTBRIDGE_SHOW_CONSOLE;
-        else process.env.BOTBRIDGE_SHOW_CONSOLE = priorConsole;
-      }
-      delete process.env.PM2_HOME;
-      assert.throws(()=>scoped.spawn('npm.cmd',['install','pm2-logrotate@3.0.1'],{}),/scoped PM2_HOME/);
-    } finally {
-      if (savedHome === undefined) delete process.env.PM2_HOME;
-      else process.env.PM2_HOME=savedHome;
-    }
   } finally {
     child.spawn = original;
     assert.equal(path.dirname(root),path.resolve(os.tmpdir()));

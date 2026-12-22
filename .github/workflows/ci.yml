@@ -73,8 +73,6 @@ jobs:
       - run: python -m pip_audit --strict
       - run: npm ci --ignore-scripts --prefix dependencies/pm2
       - run: npm audit --prefix dependencies/pm2 --audit-level=low
-      - run: npm ci --ignore-scripts --prefix dependencies/logrotate
-      - run: npm audit --prefix dependencies/logrotate --audit-level=low
   credentials-linux:
     name: Native credentials (Linux Secret Service)
     runs-on: ubuntu-24.04

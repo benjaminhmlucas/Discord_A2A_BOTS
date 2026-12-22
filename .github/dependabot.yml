@@ -19,9 +19,7 @@ updates:
       python-dependencies:
         patterns: ['*']
   - package-ecosystem: npm
-    directories:
-      - /dependencies/pm2
-      - /dependencies/logrotate
+    directory: /dependencies/pm2
     schedule:
       interval: weekly
     open-pull-requests-limit: 1

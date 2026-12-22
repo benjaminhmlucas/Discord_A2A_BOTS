@@ -13,4 +13,4 @@ Before uploading:
 
 After upload, inspect the repository file list, rendered README and Actions result. Verify that private configuration and runtime files are absent. If a credential is exposed, revoke or rotate it; deletion alone does not invalidate it.
 
-References: [GitHub sensitive-data guidance](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository), [GitHub Python CI](https://docs.github.com/en/actions/tutorials/build-and-test-code/python), [PM2 log rotation](https://github.com/keymetrics/pm2-logrotate).
+References: [GitHub sensitive-data guidance](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository), [GitHub Python CI](https://docs.github.com/en/actions/tutorials/build-and-test-code/python).

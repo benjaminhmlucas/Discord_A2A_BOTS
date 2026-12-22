@@ -1,6 +1,5 @@
-"""Aggregate retention for PM2/BotBridge logs. Never scans arbitrary project files."""
-
 import argparse
+import gzip
 import json
 import re
 import stat
@@ -11,6 +10,8 @@ from pathlib import Path
 
 LOG_NAME = re.compile(r".+\.log(?:\.\d+)?(?:\.gz)?$", re.IGNORECASE)
 TRANSCRIPTS = ("codex_incoming.md", "codex_discord_log.md", "incoming.md")
+STAMP = "%Y-%m-%d_%H-%M-%S"
+CHUNK = 1024 * 1024
 
 
 def load_config(path):
@@ -25,6 +26,10 @@ def load_config(path):
         raise ValueError("Invalid active-file limits")
     if not 1 <= config["interval_seconds"] <= 60:
         raise ValueError("Invalid polling interval")
+    if not 0 < config["rotate_bytes"] <= config["max_active_file_bytes"]:
+        raise ValueError("Invalid rotation size")
+    if not 1 <= config["retain_archives"] <= 100:
+        raise ValueError("Invalid archive retention")
     return config
 
 
@@ -55,12 +60,11 @@ def inventory(config, errors=None):
             try:
                 info = path.lstat()
             except FileNotFoundError:
-                continue  # Concurrent rotator renamed/deleted an entry.
+                continue
             except OSError as exc:
                 _inventory_error(errors, path, exc)
                 continue
             try:
-                # No recursive traversal, symlinks, junctions, or other reparse points.
                 if (
                     not stat.S_ISREG(info.st_mode)
                     or path.is_symlink()
@@ -83,6 +87,7 @@ def inventory(config, errors=None):
                     "bytes": info.st_size,
                     "mtime": info.st_mtime,
                     "archive": archive,
+                    "rotate": scope.get("rotate", False) and name.lower().endswith(".log"),
                     "scope": str(root),
                 }
             )
@@ -104,9 +109,7 @@ def _checked_path(item):
 
 
 def trim_tail(item, keep_bytes):
-    """Keep recent complete lines using in-place truncate, preserving open writers."""
     path = _checked_path(item)
-    # Bound read size even if a historical file is enormous; never copy its full body.
     with path.open("r+b") as stream:
         stream.seek(0, 2)
         original = stream.tell()
@@ -127,15 +130,77 @@ def trim_tail(item, keep_bytes):
     return original - len(tail)
 
 
+def archives_of(path):
+    pattern = re.compile(
+        re.escape(path.name[:-4]) + r"__\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?\.log\.gz"
+    )
+    found = []
+    for entry in path.parent.iterdir():
+        if not pattern.fullmatch(entry.name):
+            continue
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400:
+            found.append((info.st_mtime, entry.name, entry))
+    return [entry for _, _, entry in sorted(found, reverse=True)]
+
+
+def archive_target(path, now):
+    stem = path.name[:-4] + "__" + datetime.fromtimestamp(now).strftime(STAMP)
+    target, counter = path.with_name(stem + ".log.gz"), 1
+    while target.exists():
+        target, counter = path.with_name(f"{stem}-{counter}.log.gz"), counter + 1
+    return target
+
+
+def rotate(item, retain, now):
+    path = _checked_path(item)
+    target = archive_target(path, now)
+    with path.open("r+b") as stream:
+        stream.seek(0, 2)
+        size = stream.tell()
+        stream.seek(0)
+        try:
+            with gzip.open(target, "xb") as archive:
+                remaining = size
+                while remaining:
+                    chunk = stream.read(min(CHUNK, remaining))
+                    if not chunk:
+                        break
+                    archive.write(chunk)
+                    remaining -= len(chunk)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        stream.seek(size)
+        tail = stream.read()
+        stream.seek(0)
+        stream.write(tail)
+        stream.truncate(len(tail))
+        stream.flush()
+    expired = []
+    for old in archives_of(path)[retain:]:
+        old.unlink(missing_ok=True)
+        expired.append(str(old))
+    return str(target), size, expired
+
+
 def enforce(config):
     actions, errors = [], []
     before = inventory(config, errors)
     before_bytes = sum(f["bytes"] for f in before)
     now = time.time()
-    # Independent file guard: catches a dead rotator and legacy direct appenders.
     for item in before:
         try:
-            if not item["archive"] and item["bytes"] > config["max_active_file_bytes"]:
+            if item["rotate"] and not item["archive"] and item["bytes"] >= config["rotate_bytes"]:
+                archive, rotated, expired = rotate(item, config["retain_archives"], now)
+                actions.append(
+                    {"action": "rotate", "path": item["path"], "archive": archive, "bytes": rotated}
+                )
+                actions.extend({"action": "retain_archives", "path": old} for old in expired)
+            elif not item["archive"] and item["bytes"] > config["max_active_file_bytes"]:
                 removed = trim_tail(item, config["active_tail_bytes"])
                 actions.append(
                     {"action": "trim_oversize", "path": item["path"], "removed_bytes": removed}
@@ -150,7 +215,7 @@ def enforce(config):
                     }
                 )
         except FileNotFoundError:
-            pass  # Another rotator already removed it.
+            pass
         except (OSError, ValueError) as exc:
             errors.append({"path": item["path"], "error": type(exc).__name__})
     current = inventory(config, errors)
@@ -159,7 +224,6 @@ def enforce(config):
         before_bytes >= config["cleanup_trigger_bytes"] or total >= config["cleanup_trigger_bytes"]
     )
     if cleanup_required:
-        # Delete oldest archives first; preserve active logs whenever possible.
         archives = sorted(
             (f for f in current if f["archive"]), key=lambda f: (f["mtime"], f["path"])
         )

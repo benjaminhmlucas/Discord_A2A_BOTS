@@ -56,19 +56,6 @@ def inspect(root=ROOT):
             failures.append("log manager unhealthy/stale")
     except (OSError, ValueError, KeyError):
         failures.append("log manager health unavailable")
-    try:
-        module = (
-            Path(os.environ.get("PM2_HOME", ROOT / ".pm2"))
-            / "modules/pm2-logrotate/node_modules/pm2-logrotate/app.js"
-        )
-        source = module.read_text(encoding="utf-8")
-        if (
-            "val === true || val === 'true'" not in source
-            or "val === false || val === 'false'" not in source
-        ):
-            failures.append("logrotate Boolean fix missing; verify module after reinstall")
-    except OSError:
-        failures.append("logrotate module unavailable")
     drives = {}
     roots = {
         root.resolve().anchor,

@@ -12,26 +12,8 @@ Module._load = function (request, parent, isMain) {
   const value = load.apply(this, arguments);
   if (request === 'child_process' && parent && parent.filename.endsWith(path.join('pm2', 'lib', 'API', 'Modules', 'NPM.js'))) {
     validate(path.resolve(path.dirname(parent.filename), '../../..'));
-    return { ...value, spawn(command, args, options) {
-      const windowsHide = process.env.BOTBRIDGE_SHOW_CONSOLE !== '1';
-      const npm = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
-      if (args.includes('pm2-logrotate@3.0.1')) {
-        if (!process.env.PM2_HOME) throw new Error('A scoped PM2_HOME is required');
-        let index = args.indexOf('--prefix');
-        if (index < 0) index = args.indexOf('--cwd');
-        const prefix = args[index + 1];
-        const expected = path.resolve(process.env.PM2_HOME, 'modules', 'pm2-logrotate');
-        if (index < 0 || typeof prefix !== 'string' || path.resolve(prefix) !== expected)
-          throw new Error('Refusing an unexpected logrotate installation directory');
-        const locked = path.resolve(__dirname, '../dependencies/logrotate');
-        fs.copyFileSync(path.join(locked, 'package.json'), path.join(expected, 'package.json'));
-        fs.copyFileSync(path.join(locked, 'package-lock.json'), path.join(expected, 'package-lock.json'));
-        return value.spawn(process.execPath,
-          [npm, 'ci', '--ignore-scripts', '--prefix', expected, '--loglevel=error'],
-          { ...options, shell: false, windowsHide });
-      }
-      if (command !== 'npm.cmd') return value.spawn(command, args, { ...options, windowsHide });
-      return value.spawn(process.execPath, [npm, ...args], { ...options, shell: false, windowsHide });
+    return { ...value, spawn() {
+      throw new Error('PM2 module installs are disabled in this checkout');
     } };
   }
   const file = Module._resolveFilename(request, parent, isMain);

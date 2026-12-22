@@ -87,7 +87,7 @@ npm ci --prefix tools/pm2
 npm audit --prefix tools/pm2
 ```
 
-Run `scripts/start.ps1`. Startup invokes Node directly with the configured local PM2 entry, uses a dedicated `.pm2` directory inside this checkout, installs log rotation with the same dependency overrides, verifies its Boolean parser fix, and starts the configured processes. It does not register a login startup task or save the process list automatically. PM2 7.1.4 watches files with its own patched copy of Chokidar 3.6.0, which the dependency overrides and audits don't cover, so file watching is left off: bot services use `watch: false`.
+Run `scripts/start.ps1`. Startup invokes Node directly with the configured local PM2 entry, uses a dedicated `.pm2` directory inside this checkout, and starts the configured processes. The BotBridge log manager rotates PM2's logs, so no PM2 module is installed. On an older installation, startup first adds the rotation settings to `log_management.config.json` and uninstalls the retired pm2-logrotate module. It does not register a login startup task or save the process list automatically. PM2 7.1.4 watches files with its own patched copy of Chokidar 3.6.0, which the dependency overrides and audits don't cover, so file watching is left off: bot services use `watch: false`.
 
 7. Inspect `.pm2/logs/` and `runtime_state/setup_health.json`. After all enabled identities are connected and healthy, save the list in the same PowerShell session:
 
@@ -96,9 +96,9 @@ Run `scripts/start.ps1`. Startup invokes Node directly with the configured local
 & .\scripts\pm2.ps1 save
 ```
 
-Use `scripts/pm2.ps1` for every PM2 command in this installation. It sets both the checkout's `PM2_HOME` and its scoped Node preloader. PM2 7.1.4 otherwise uses fixed Windows named pipes despite different home folders; bare PM2 commands could reach another daemon. The preloader also preserves installer paths containing spaces and shell metacharacters. It applies to nested PM2 copies used by logrotate. Do not persist its `NODE_OPTIONS` value in the global user environment.
+Use `scripts/pm2.ps1` for every PM2 command in this installation. It sets both the checkout's `PM2_HOME` and its scoped Node preloader. PM2 7.1.4 otherwise uses fixed Windows named pipes despite different home folders; bare PM2 commands could reach another daemon. The preloader also preserves installer paths containing spaces and shell metacharacters. Do not persist its `NODE_OPTIONS` value in the global user environment.
 
-The preloader rejects other PM2 versions and installs logrotate from its committed integrity lock using npm ci with lifecycle scripts disabled. This also pins logrotate's transitive PM2 dependency, which otherwise requests `latest`. Review and retest the namespace adapter before updating PM2. Recheck both dependency trees after installation with `npm audit --prefix tools/pm2` and `npm audit --prefix .pm2/modules/pm2-logrotate`. Audits identify known advisories and do not establish absence of vulnerabilities.
+The preloader rejects other PM2 versions and refuses every `pm2 install` of a PM2 module. Review and retest the namespace adapter before updating PM2. Recheck the dependency tree after installation with `npm audit --prefix tools/pm2`. Audits identify known advisories and do not establish absence of vulnerabilities.
 
 A service that exits with a configured stop exit code shows `stopped`, with PID zero and an unchanged restart count, even when a restart delay is configured. The real lifecycle test checks exit 103 across the restart delay.
 
@@ -167,7 +167,7 @@ node --test --experimental-test-coverage --test-coverage-lines=100 --test-covera
 
 Both unit tests and setup integration tests are required. Coverage must be exactly 100% of statements and branch outcomes in every shipped Python module, with no coverage exclusions. JavaScript production configuration must also pass 100% line, branch and function coverage. See [testing procedures](docs/TESTING.md) for the native Windows installation, PowerShell, process-protection and 1 GB log-budget checks.
 
-Default tests use fake Discord destinations and AI consumers, alongside real Windows PM2 daemons, npm/module installation, log rotation and process supervision. They do not contact Discord or consume AI credits. Windows native tests use Windows PowerShell 5.1, included with Windows, alongside Node 24.24.0, npm and the Python 3.11 launcher; they install dependencies into a temporary checkout. No additional PowerShell installation is required. Explicit private opt-in tests additionally verify real authenticated providers. The GitHub Actions workflow runs the default checks on pushes and pull requests. Check the Actions results for the exact commit before deploying it.
+Default tests use fake Discord destinations and AI consumers, alongside real Windows PM2 daemons, npm installation, log rotation and process supervision. They do not contact Discord or consume AI credits. Windows native tests use Windows PowerShell 5.1, included with Windows, alongside Node 24.24.0, npm and the Python 3.11 launcher; they install dependencies into a temporary checkout. No additional PowerShell installation is required. Explicit private opt-in tests additionally verify real authenticated providers. The GitHub Actions workflow runs the default checks on pushes and pull requests. Check the Actions results for the exact commit before deploying it.
 
 ## CI and merge policy
 

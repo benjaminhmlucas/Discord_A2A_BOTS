@@ -1,10 +1,29 @@
-"""Create local settings with user-supplied IDs, without starting bots or storing secrets."""
-
 import argparse
 import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+DESCRIPTION = (
+    "Create local settings with user-supplied IDs, without starting bots or storing secrets."
+)
+ROTATION = {"rotate_bytes": 10_485_760, "retain_archives": 5}
+
+
+def rotated(root):
+    return {str(root / ".pm2"), str(root / ".pm2/logs")}
+
+
+def upgrade_log_config(root=ROOT):
+    root = Path(root).resolve()
+    path = root / "log_management.config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if all(key in config for key in ROTATION):
+        return False
+    config.update({key: config.get(key, value) for key, value in ROTATION.items()})
+    for scope in config["scopes"]:
+        scope["rotate"] = str(Path(scope["directory"]).resolve()) in rotated(root)
+    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    return True
 
 
 def initialize(owner_id, channel_id, codex_id, antigravity_id, claude_id, root=ROOT):
@@ -42,8 +61,16 @@ def initialize(owner_id, channel_id, codex_id, antigravity_id, claude_id, root=R
         "active_tail_bytes": 5_242_880,
         "archive_max_age_days": 14,
         "interval_seconds": 5,
+        **ROTATION,
         "state_file": str(root / "log_management_state.json"),
-        "scopes": [{"directory": str(path), "include_transcripts": path == root} for path in paths],
+        "scopes": [
+            {
+                "directory": str(path),
+                "include_transcripts": path == root,
+                "rotate": str(path) in rotated(root),
+            }
+            for path in paths
+        ],
     }
     (root / "bridge_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     (root / "local_settings.json").write_text(
@@ -64,7 +91,7 @@ def initialize(owner_id, channel_id, codex_id, antigravity_id, claude_id, root=R
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=DESCRIPTION)
     for key in ("owner-id", "channel-id", "codex-id", "antigravity-id", "claude-id"):
         parser.add_argument("--" + key, type=int, required=True)
     args = parser.parse_args()

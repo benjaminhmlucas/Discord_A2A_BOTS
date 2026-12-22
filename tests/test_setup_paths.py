@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from test_setup import module, release, logrotate
+from test_setup import module, release
 
 ROOT = Path(__file__).resolve().parent.parent
 manage = module("manage_setup", "scripts/manage.py")
@@ -24,6 +24,9 @@ def installation(root, absolute=False):
         "pm2_cli": str(root / "tools/pm2/pm2.js") if absolute else "tools/pm2/pm2.js",
     }
     (root / "local_settings.json").write_text(json.dumps(settings))
+    scopes = [root / ".pm2", root / ".pm2/logs", root]
+    legacy = {"scopes": [{"directory": str(path), "include_transcripts": False} for path in scopes]}
+    (root / "log_management.config.json").write_text(json.dumps(legacy))
 
 
 def test_setup_subprocesses_receive_scoped_paths_and_stop_on_failures(tmp_path):
@@ -127,7 +130,7 @@ def test_manage_cleanup_targets_only_the_owned_live_command(mode):
 
 
 @pytest.mark.parametrize(
-    "action,index", [("setup", i) for i in range(3)] + [("start", i) for i in range(7)]
+    "action,index", [("setup", i) for i in range(3)] + [("start", i) for i in range(2)]
 )
 def test_each_setup_and_start_failure_aborts_before_later_steps(tmp_path, action, index):
     installation(tmp_path)
@@ -145,13 +148,14 @@ def test_each_setup_and_start_failure_aborts_before_later_steps(tmp_path, action
         with pytest.raises(subprocess.CalledProcessError):
             manage.manage(action, tmp_path)
     assert len(attempts) == index + 1
-    if action == "start" and index < 6:
+    if action == "start" and index < 1:
         assert not any("ecosystem.config.js" in str(arg) for command in attempts for arg in command)
 
 
 @pytest.mark.parametrize("absolute", [False, True])
 def test_start_complete_order_no_shell_and_no_automatic_save(tmp_path, absolute):
     installation(tmp_path, absolute)
+    (tmp_path / ".pm2/modules/pm2-logrotate").mkdir(parents=True)
     with (
         patch.object(manage, "run") as run,
         patch.object(
@@ -160,13 +164,49 @@ def test_start_complete_order_no_shell_and_no_automatic_save(tmp_path, absolute)
     ):
         manage.manage("start", tmp_path)
         commands = [call.args[0] for call in run.call_args_list]
-        assert len(commands) == 7
+        assert len(commands) == 2
         assert commands[0][-1] == tmp_path / "preflight.py"
         assert commands[-1][-2:] == ["start", tmp_path / "ecosystem.config.js"]
         assert not any("save" in command for command in commands)
         assert all(
             call.args[2]["PM2_HOME"] == str(tmp_path / ".pm2") for call in run.call_args_list
         )
+
+
+def test_start_retires_pm2_logrotate_and_upgrades_rotation_settings(tmp_path):
+    installation(tmp_path)
+    retired = tmp_path / ".pm2/modules/pm2-logrotate/node_modules/pm2-logrotate"
+    retired.mkdir(parents=True)
+    (retired / "package.json").write_text("{}")
+    with (
+        patch.object(manage, "run") as run,
+        patch.object(manage.shutil, "which", return_value=None),
+    ):
+        manage.manage("start", tmp_path)
+    commands = [call.args[0] for call in run.call_args_list]
+    assert [command[-2:] for command in commands[1:]] == [
+        ["uninstall", "pm2-logrotate"],
+        ["start", tmp_path / "ecosystem.config.js"],
+    ]
+    assert run.call_args_list[1].args[2]["BOTBRIDGE_PM2_METADATA_ONLY"] == "1"
+    upgraded = json.loads((tmp_path / "log_management.config.json").read_text())
+    assert (upgraded["rotate_bytes"], upgraded["retain_archives"]) == (10_485_760, 5)
+    assert [scope["rotate"] for scope in upgraded["scopes"]] == [True, True, False]
+
+
+def test_rotation_upgrade_keeps_existing_values_and_runs_once(tmp_path):
+    installation(tmp_path)
+    path = tmp_path / "log_management.config.json"
+    legacy = json.loads(path.read_text())
+    legacy["retain_archives"] = 3
+    path.write_text(json.dumps(legacy))
+    assert manage.upgrade_log_config(tmp_path) is True
+    upgraded = json.loads(path.read_text())
+    assert (upgraded["rotate_bytes"], upgraded["retain_archives"]) == (10_485_760, 3)
+    upgraded["scopes"][2]["rotate"] = True
+    path.write_text(json.dumps(upgraded))
+    assert manage.upgrade_log_config(tmp_path) is False
+    assert json.loads(path.read_text()) == upgraded
 
 
 @pytest.mark.parametrize(
@@ -284,7 +324,6 @@ def test_release_tree_errors_are_findings(tmp_path, kind):
     assert count == (0 if kind == "empty" else 1)
 
 
-# Built at runtime so this file never holds a literal personal path itself.
 B = "\\"
 PERSONAL = [
     "C:" + B + "Users" + B + "someone" + B + "project",
@@ -294,38 +333,26 @@ PERSONAL = [
     "/Users/" + "someone/project",
     "file://" + "/home/" + "someone",
     "C:" + B + "PROGRA" + "~1" + B + "tool",
-    # A personal name that only starts like a shared profile.
     "C:" + B + "Users" + B + "Public-Smith" + B + "notes",
     "c:/users/" + "Default.Jane/notes",
-    # A shared profile name that is only part of a longer folder name.
     "C:" + B + "Users" + B + "Public Smith" + B + "notes",
     "C:/Users/" + "Public!/notes",
     "C:/Users/" + "All Users Backup/notes",
-    # The whole folder name counts: a quote ends it, and so does a separator however
-    # many words come first.
     '"C:/Users/' + 'Public Smith"',
     "'C:/Users/" + "Public!'",
     "C:/Users/" + "Public One Two Three Four/notes",
     "`/home/" + "Default Jane`",
-    # Shared profiles exist only on Windows. Under a Linux or macOS home the same
-    # names are ordinary accounts.
     "/home/" + "public/notes",
     "/home/" + "Default",
     "/Users/" + "Public/notes",
-    # A personal path after a shared one on the same line.
     "C:" + B + "Users" + B + "Public and C:" + B + "Users" + B + "someone",
     "Shared: C:/Users/Public. See /home/" + "someone",
-    # Sentence punctuation ends a name only when white space follows it.
     "C:/Users/" + "Public./notes",
-    # A file URL names a local path.
     "file:///C:/Users/" + "someone",
-    # Home names outside ASCII.
     "/home/" + "\u00e9lodie/project",
     "/Users/" + "\u5f20\u4f1f",
-    # The WSL and Git Bash spellings of a Windows profile.
     "/mnt/c/Users/" + "someone/project",
     "/c/Users/" + "someone",
-    # Short names in lower case, with a two-digit suffix, and deeper in a local path.
     "c:/progra" + "~1/tool",
     "C:" + B + "PERSO" + "~12" + B + "tool",
     '{"temp": "C:' + B * 2 + "Temp" + B * 2 + "PERSO" + "~1" + B * 2 + 'cache"}',
@@ -346,13 +373,11 @@ PLACEHOLDERS = [
     "C:/BotBridgeNotes and C:/Windows",
     "mask = value & ~1",
     "git reset main~1, about ~10 minutes",
-    # Short-name shapes outside a rooted local path.
     "git show HEAD" + "~1 and HEAD" + "~12/notes",
     "Shared: C:/Users/Public and C:/Users/Default.",
     "`C:" + B + "Users" + B + 'Public` and "C:/Users/All Users"',
     "C:" + B + "Users" + B + "All Users is shared by everyone",
     "See /home/ for each account",
-    # Nothing inside a web URL counts, wherever the path starts within it.
     "https://example.test/progra" + "~1/guide",
     "https://example.test/releases!/progra" + "~1/guide",
     "https://example.test/?next=/progra" + "~1/guide&u=/home/" + "someone",
@@ -373,7 +398,6 @@ def test_release_gate_allows_placeholder_and_shared_paths(tmp_path, text):
 
 
 def test_release_gate_finds_this_machines_and_configured_private_folders(tmp_path):
-    # Outside the checkout, so only the home pattern can match it.
     home = Path(B + "srv" + B + "profile-owner")
     deployed = "E:" + B + "Deployed" + B + "Install"
     texts = {
@@ -382,7 +406,6 @@ def test_release_gate_finds_this_machines_and_configured_private_folders(tmp_pat
         "deployed.md": "Runs from e:/deployed/install today",
         "sentence.md": "It runs from E:/Deployed/Install.",
         "similar.md": "E:" + B + "Deployed" + B + "InstallerCache and E:/Deployed/Install.d",
-        # The same folder names inside a URL are not a local path.
         "url.md": "https://example.test/srv/profile-owner/guide and "
         "https://example.test/e/Deployed/Install",
     }
@@ -401,14 +424,12 @@ def test_release_gate_finds_this_machines_and_configured_private_folders(tmp_pat
         ("home.md", "personal folder path"),
         ("sentence.md", "personal folder path"),
     ]
-    # A bare drive or filesystem root never becomes a pattern.
     with (
         patch.object(Path, "home", return_value=Path(B)),
         patch.dict(os.environ, {"BOTBRIDGE_PRIVATE_PATHS": ""}),
     ):
         assert release.private_folders("E:" + B) == []
         (drive,) = release.private_folders(deployed)
-    # A folder on a Windows drive is also found in its WSL and Git Bash spellings.
     assert drive.search("/mnt/e/deployed/install/logs")
     assert drive.search("See /e/Deployed/Install.")
     assert not drive.search("https://example.test/e/Deployed/Install")
@@ -451,32 +472,3 @@ def test_release_cli_exit_contract(names, code):
         with pytest.raises(SystemExit) as stopped:
             runpy.run_path(str(ROOT / "scripts/check_release.py"), run_name="__main__")
         assert stopped.value.code == code
-
-
-def test_logrotate_missing_fix_is_refused_unchanged_and_cli(tmp_path):
-    (tmp_path / "package.json").write_text('{"version":"3.0.1"}')
-    path = tmp_path / "app.js"
-    # The 3.0.0 parser, which ignored real Boolean values.
-    unfixed = (
-        "const parseBool = (str, defaultVal = false) => {\n"
-        "  if (str === 'true') return true;\n"
-        "  if (str === 'false') return false;\n"
-        "  return defaultVal;\n};\n"
-    )
-    for source in ("unexpected source", unfixed):
-        path.write_text(source)
-        with pytest.raises(RuntimeError, match="Boolean parser fix missing"):
-            logrotate.verify(tmp_path)
-        assert path.read_text() == source
-    assert not (tmp_path / "app.js.bak").exists()
-    original_read = Path.read_text
-
-    def read(path, *args, **kwargs):
-        if path.name == "package.json":
-            return '{"version":"3.0.1"}'
-        if path.name == "app.js":
-            return logrotate.FIX
-        return original_read(path, *args, **kwargs)
-
-    with patch.object(Path, "read_text", read):
-        runpy.run_path(str(ROOT / "scripts/fix_logrotate.py"), run_name="__main__")

@@ -1,5 +1,3 @@
-"""Windows integration tests with real interpreters, scoped files and deterministic provider/PM2 adapters."""
-
 import ctypes
 import hashlib
 import json
@@ -149,9 +147,24 @@ def test_fresh_install_and_start_success_and_failure_propagation(tmp_path):
     pm2.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(root / "tests/fixtures/fake_pm2.cjs", pm2)
     (root / "local_settings.json").write_text(json.dumps(local))
+    settings = root / "log_management.config.json"
+    legacy = json.loads(settings.read_text())
+    for key in ("rotate_bytes", "retain_archives"):
+        legacy.pop(key)
+    for scope in legacy["scopes"]:
+        scope.pop("rotate")
+    settings.write_text(json.dumps(legacy))
+    retired = root / ".pm2/modules/pm2-logrotate/node_modules/pm2-logrotate"
+    retired.mkdir(parents=True)
+    (retired / "package.json").write_text("{}")
     wrapper("start.ps1", "start")
     records = json.loads((root / ".pm2/fixture_commands.json").read_text())
-    assert [row[0] for row in records] == ["install", "multiset", "set", "restart", "start"]
+    assert records[:-1] == [["uninstall", "pm2-logrotate"]]
+    assert records[-1][0] == "start"
+    upgraded = json.loads(settings.read_text())
+    assert (upgraded["rotate_bytes"], upgraded["retain_archives"]) == (10_485_760, 5)
+    assert [scope["rotate"] for scope in upgraded["scopes"]] == [True, True, False, False]
+    (retired / "package.json").unlink()
     assert records[-1][1] == str(root / "ecosystem.config.js")
     assert not list((root / "runtime_state").glob("health_*.json"))
     wrapper("pm2.ps1", "pm2-command", extra=("-TargetArguments", "list"))
@@ -162,10 +175,10 @@ def test_fresh_install_and_start_success_and_failure_propagation(tmp_path):
     )
     assert json.loads((root / "log_management_state.json").read_text())["status"] == "ok"
     failing = env.copy()
-    failing["BOTBRIDGE_FAKE_PM2_FAIL"] = "install"
+    failing["BOTBRIDGE_FAKE_PM2_FAIL"] = "start"
     wrapper("start.ps1", "start-failure", 1, failing)
     after = json.loads((root / ".pm2/fixture_commands.json").read_text())
-    assert after[len(records) :] == [["install", "pm2-logrotate@3.0.1"]]
+    assert after[len(records) :] == [["start", str(root / "ecosystem.config.js")]]
     wrapper("setup.ps1", "setup-failure", 7, extra=("-StubPythonLauncher", "-StubExitCode", "7"))
     assert len(receipts) == 5
 
@@ -261,7 +274,7 @@ def test_real_windows_job_kills_only_spawned_descendant(tmp_path):
         pid = int(parent.stdout.readline().strip())
         handle = kernel.OpenProcess(0x00100000, False, pid)
         assert handle
-        assert kernel.WaitForSingleObject(handle, 0) == 258  # Descendant alive before parent exit.
+        assert kernel.WaitForSingleObject(handle, 0) == 258
         parent.terminate()
         parent.wait(timeout=10)
         assert kernel.WaitForSingleObject(handle, 5000) == 0
